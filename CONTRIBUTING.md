@@ -17,10 +17,15 @@ Build both programs before pressing Open in a development copy: `cargo build --b
 
 | File | What it does |
 | --- | --- |
-| `src/main.rs` | The window |
+| `src/main.rs` | The window and its main pages |
+| `src/workspace.rs` | Account and helper pages, with their terminal tabs |
+| `src/terminal.rs` | One terminal tab: its program, screen, keyboard and mouse |
+| `src/gallery.rs` | Picture previews and the large view |
 | `src/notify.rs` | Windows notifications |
 | `src/lib.rs` | Accounts, usage, tracking, launching and handover |
 | `src/history.rs` | Finds the chats Claude Code has saved |
+| `src/pictures.rs` | Finds the pictures a chat made or looked at |
+| `src/helpers.rs` | The AI tools Shiftover knows, with their install commands and arguments |
 | `src/local.rs` | The agent that runs local models, and its file safety rules |
 | `src/bin/shiftover-tool.rs` | What Claude Code runs in the background: status line, hooks and the `ask_helper` tool |
 

@@ -8,7 +8,8 @@ public issue. Only the latest release gets fixes.
 - **Logins:** it never opens Claude's login files. It asks Claude Code who is signed in, and gives each account its own folder.
 - **Local data:** settings, activity and handover sheets are plain files in `%LOCALAPPDATA%\Shiftover`. They can contain your
   prompts and file names. Activity and sheets are removed after 30 days, the next time the app starts.
-- **Helpers:** ChatGPT and Gemini jobs run through their own command-line tools, so project content goes to those companies.
+- **Helpers:** ChatGPT, Gemini, Grok, Copilot, Qwen, Mistral and OpenCode jobs run through their own command-line tools, so
+  project content goes to those companies, or to the provider you picked in the tool.
   A custom helper is a program you choose, and it runs with your permissions.
 - **Local models:** they can only reach files inside the project and can't run commands. Editing is off by default, and
   `.git`, `.claude`, `.vscode`, `.husky` and `.mcp.json` are always protected. Traffic to them is unencrypted HTTP, so keep them

@@ -238,19 +238,37 @@ fn old_window_closes_only_when_nothing_is_lost() {
     let step = |key: &str, value: Value| {
         let mut old = chat.clone();
         old[key] = value;
-        close_step(&closing, &[old, new.clone()])
+        close_step(&closing, &[old, new.clone()], false)
     };
     assert_eq!(step("state", json!("idle")), Close::Now);
-    assert_eq!(close_step(&closing, std::slice::from_ref(&chat)), Close::Wait); // new chat hasn't started
+    assert_eq!(close_step(&closing, std::slice::from_ref(&chat), false), Close::Wait); // new chat hasn't started
     assert_eq!(step("state", json!("working")), Close::Wait);
     assert_eq!(step("background", json!(["npm test"])), Close::Wait);
     assert_eq!(step("background", Value::Null), Close::Wait);
     assert_eq!(step("prompts", json!(["go", "<task-notification>done"])), Close::Now);
     assert_eq!(step("prompts", json!(["go", "one more thing"])), Close::Keep);
+    assert_eq!(step("prompts", json!(["go", "one more thing", "<task-notification>done"])), Close::Keep);
     assert_eq!(step("state", json!("closed")), Close::Keep);
     assert_eq!(step("window", json!("w9")), Close::Keep); // reopened somewhere else
     let other = json!({"id":"c","window":"w1","state":"idle","prompts":["x"]});
-    assert_eq!(close_step(&closing, &[chat.clone(), new.clone(), other]), Close::Keep);
+    assert_eq!(close_step(&closing, &[chat.clone(), new.clone(), other], false), Close::Keep);
+}
+
+#[test]
+fn old_window_can_close_with_jobs_running() {
+    let chat = json!({"id":"a","account":"one","window":"w1","state":"idle","background":["npm test"],"prompts":["go"]});
+    let new = json!({"id":"b","account":"two","window":"w2","state":"working","prompts":["Continue"]});
+    let closing = Closing { chat: chat.clone(), new_window: "w2".into() };
+    let step = |key: &str, value: Value| {
+        let mut old = chat.clone();
+        old[key] = value;
+        close_step(&closing, &[old, new.clone()], true)
+    };
+    assert_eq!(step("background", json!(["npm test"])), Close::Now);
+    assert_eq!(step("background", Value::Null), Close::Now); // Claude Code didn't say
+    assert_eq!(step("state", json!("working")), Close::Wait);
+    assert_eq!(close_step(&closing, std::slice::from_ref(&chat), true), Close::Wait); // new chat hasn't started
+    assert_eq!(step("prompts", json!(["go", "one more thing"])), Close::Keep);
 }
 
 #[test]
@@ -304,6 +322,48 @@ fn settled_chats_are_remembered() {
 }
 
 #[test]
+fn handed_over_chats_come_back_when_used_again() {
+    let moved = || handed_over(&sessions("moved")).contains("ho");
+    let say = |prompt: &str, at: f64| hook("ho", "moved", "UserPromptSubmit", json!({"prompt": prompt}), at);
+    say("go", T);
+    settle(&sessions("moved")[0], None).unwrap();
+    assert!(!moved(), "declined, not handed over");
+    settle(&sessions("moved")[0], Some(T + 1.0)).unwrap();
+    assert!(moved());
+    say("<task-notification>done", T + 2.0);
+    assert!(moved(), "a finished job isn't a new message");
+    say("one more thing", T + 3.0);
+    assert!(!moved());
+}
+
+#[test]
+fn pictures_are_saved_newest_last() {
+    let folder = std::env::temp_dir().join(format!("shiftover-pictures-{}", unique()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let path = |i: usize| folder.join(format!("p{i}.png")).to_string_lossy().into_owned();
+    (0..15).for_each(|i| std::fs::write(path(i), "x").unwrap());
+    let send = |event: &str, mut extra: Value| {
+        extra["cwd"] = json!(folder);
+        hook("pic", "pica", event, extra, T);
+        sessions("pica")[0]["pictures"].clone()
+    };
+    let used = |tool: &str, i: usize| {
+        send("PostToolUse", json!({"tool_name": tool, "tool_input": {"file_path": path(i)}, "tool_response": {}}))
+    };
+    let paths = |all: &[usize]| json!(all.iter().map(|&i| path(i)).collect::<Vec<_>>());
+    used("Write", 0);
+    assert_eq!(used("Read", 1), paths(&[0, 1]));
+    assert_eq!(send("Stop", json!({"last_assistant_message": "Saved as `p2.png`."})), paths(&[0, 1, 2]));
+    assert_eq!(used("Read", 0), paths(&[1, 2, 0]), "seen again, so it moves to the end");
+    for tool in ["Grep", "Glob"] {
+        assert_eq!(used(tool, 3), paths(&[1, 2, 0]), "{tool} only searches");
+    }
+    (3..14).for_each(|i| drop(used("Write", i)));
+    assert_eq!(used("Write", 14), paths(&[3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]));
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
 fn idle_chats_with_no_window_count_as_closed() {
     let after = |state: &str, seen: f64, handed_over: f64, open: bool| {
         let mut all = [json!({"state": state, "state_at": seen, "seen": seen, "handed_over": handed_over, "window": "w"})];
@@ -315,7 +375,21 @@ fn idle_chats_with_no_window_count_as_closed() {
     assert_eq!(after("idle", T - 60.0, T - 1100.0, false), "idle"); // used again since the handover
     assert_eq!(after("idle", T - 1200.0, 0.0, false), "idle");
     assert_eq!(after("idle", T - 4000.0, 0.0, false), "closed");
-    assert_eq!(after("working", T - 4000.0, 0.0, false), "working");
+}
+
+#[test]
+fn chats_cut_off_while_working_count_as_closed() {
+    let after = |state: &str, window: &str, quiet_for: f64, open: bool| {
+        let mut all = [json!({"state": state, "state_at": T - quiet_for, "seen": T - quiet_for, "window": window})];
+        presume_closed(&mut all, &|_| open, T);
+        text(&all[0], "state").to_owned()
+    };
+    for state in ["working", "waiting"] {
+        assert_eq!(after(state, "w", 660.0, false), "closed");
+        assert_eq!(after(state, "w", 660.0, true), state); // its window is still open
+        assert_eq!(after(state, "", 4000.0, false), state); // not opened by Shiftover, so there's no way to tell
+        assert_eq!(after(state, "w", 540.0, false), state);
+    }
 }
 
 #[test]
@@ -391,4 +465,20 @@ fn dated_reset_keeps_the_day_separate_from_the_clock() {
     let (five, week) = parse_usage(report, 1_798_679_321.0, None).unwrap();
     assert_eq!(five, Some((11.0, 1_798_695_000.0)));
     assert_eq!(week, (99.0, 1_799_103_600.0));
+}
+
+#[test]
+fn a_chat_from_outside_the_app_stays_handed_over() {
+    setup();
+    settle(&json!({"id": "never-tracked", "account": "nt"}), Some(T)).unwrap();
+    assert!(handed_over(&load_sessions(1e6, T + 100.0)).contains("never-tracked"));
+}
+
+#[cfg(windows)]
+#[test]
+fn an_answer_survives_a_program_left_running() {
+    let mut command = quiet("cmd");
+    command.args(["/c", "echo answer& start /b ping -n 12 127.0.0.1"]);
+    let done = run_with_input(command, "", || true).unwrap();
+    assert!(done.ok && done.out.contains("answer"));
 }

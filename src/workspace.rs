@@ -32,7 +32,7 @@ impl App {
             self.view = View::Overview;
             return;
         };
-        let accent = if helper { PEOPLE[0] } else { self.colour(id) };
+        let accent = if helper { super::accent() } else { self.colour(id) };
         let key = (helper, id.to_owned());
         let mut tabs: Vec<_> = self
             .windows
@@ -49,6 +49,24 @@ impl App {
             }
         }
         let mut active = self.selected.get(&key).cloned();
+        let chat_in = |sessions: &[Value], window: Option<&String>| {
+            let here = |s: &&Value| text(s, "account") == id && window.is_none_or(|k| text(s, "window") == k);
+            sessions.iter().filter(here).find(|s| !helper && text(s, "state") != "closed").cloned()
+        };
+        // Newest first, and without the ones in tabs that aren't showing.
+        let pictures: Vec<PathBuf> = match active.as_ref().and_then(|k| self.windows.get_mut(k)) {
+            Some(term) if helper => term.pictures(ui.ctx()),
+            Some(_) => self
+                .snap
+                .sessions
+                .iter()
+                .find(|s| Some(text(s, "window")) == active.as_deref())
+                .map(|s| list(s, "pictures").iter().filter_map(Value::as_str).map(PathBuf::from).collect())
+                .unwrap_or_default(),
+            None => vec![],
+        };
+        let pictures: Vec<_> = pictures.into_iter().rev().collect();
+        let wide = ui.available_width() > 748.;
         ui.horizontal(|ui| {
             ui.label(bold(clip(name, 22), 22., l.ink));
             if !tabs.is_empty() {
@@ -67,6 +85,9 @@ impl App {
                     }
                 }
                 self.project_button(ui);
+                if !wide && !self.details && !pictures.is_empty() && button(ui, &format!("Pictures ({})", pictures.len()), None) {
+                    self.gallery.open = Some((pictures.clone(), 0));
+                }
             });
         });
         ui.add_space(5.);
@@ -130,19 +151,11 @@ impl App {
             });
             ui.add_space(3.);
         }
-        let session = self
-            .snap
-            .sessions
-            .iter()
-            .find(|s| {
-                !helper
-                    && text(s, "account") == id
-                    && text(s, "state") != "closed"
-                    && active.as_ref().is_none_or(|k| text(s, "window") == k)
-            })
-            .cloned();
+        let session = chat_in(&self.snap.sessions, active.as_ref());
+        if let (Some(window), Some(chat)) = (&active, session.as_ref().filter(|s| num(s, "handed_over") > 0.)) {
+            self.moved_line(ui, window, chat);
+        }
         let jobs: Vec<_> = self.snap.jobs.iter().filter(|j| helper && text(j, "helper") == id).take(8).cloned().collect();
-        let wide = ui.available_width() > 748.;
         let height = ui.available_height().max(210.);
         let width = ui.available_width() - if wide { 220. } else { 0. };
         ui.horizontal_top(|ui| {
@@ -153,7 +166,7 @@ impl App {
                 {
                     ui.push_id(window, |ui| {
                         ui.set_height(height);
-                        term.show(ui, accent, self.dialog.is_none());
+                        term.show(ui, accent, self.dialog.is_none() && self.gallery.open.is_none());
                     });
                 } else {
                     ScrollArea::vertical().id_salt(("start", id)).show(ui, |ui| {
@@ -196,8 +209,7 @@ impl App {
                             });
                             ui.add_space(8.);
                         });
-                        let recent: Vec<_> =
-                            self.chats.iter().flatten().filter(|c| !helper && c.account == id).take(6).cloned().collect();
+                        let recent: Vec<_> = self.open_chats().filter(|c| !helper && c.account == id).take(6).cloned().collect();
                         if !recent.is_empty() {
                             ui.add_space(10.);
                             ui.label(bold("Recent chats", 16., l.ink));
@@ -213,7 +225,9 @@ impl App {
                                 });
                             }
                         }
-                        if helper {
+                        if let Some(h) = &bot {
+                            ui.add_space(6.);
+                            self.tool_card(ui, h);
                             self.activity(ui, Some(id));
                         }
                     });
@@ -278,10 +292,48 @@ impl App {
                             ui.label(plain(text(j, "title"), 13., l.ink));
                             ui.label(plain(text(j, "status"), 12., accent));
                         }
+                        if !pictures.is_empty() {
+                            ui.add_space(12.);
+                            ui.label(bold("Pictures", 14., l.ink));
+                            self.gallery.previews(ui, &pictures);
+                        }
                     });
                 });
             }
         });
+    }
+
+    /// Says why a handed-over tab is still here, with a way to close it now.
+    fn moved_line(&mut self, ui: &mut Ui, window: &str, chat: &Value) {
+        let waiting = self.closing.iter().find(|c| text(&c.chat, "window") == window);
+        let jobs = list(chat, "background").iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ");
+        let words = match (waiting, jobs.is_empty()) {
+            (_, false) => format!("Handed over. Still running here: {}", clip(&jobs, 110)),
+            (Some(_), true) => "Handed over. This tab closes once the new chat is working and nothing runs here.".into(),
+            (None, true) => "Handed over. The work carries on in a new chat.".into(),
+        };
+        let l = look(ui);
+        Frame::new().fill(l.card.lerp_to_gamma(WARN, 0.18)).corner_radius(12).inner_margin(Margin::symmetric(14, 6)).show(
+            ui,
+            |ui| {
+                ui.horizontal(|ui| {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if button(ui, "Close old tab", Some(WARN)) {
+                            if jobs.is_empty() {
+                                self.close_window(window);
+                            } else {
+                                let body = format!("This is still running in it and will stop: {}", clip(&jobs, 200));
+                                self.ask("Close the old tab?", body, "Close", Action::CloseTerminal(window.to_owned()));
+                            }
+                        }
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            ui.add(egui::Label::new(plain(words, 13., l.ink)).truncate()).on_hover_text(jobs);
+                        });
+                    });
+                });
+            },
+        );
+        ui.add_space(3.);
     }
 
     fn move_selected(&mut self, a: &Account, session: Option<&Value>, same: bool) {

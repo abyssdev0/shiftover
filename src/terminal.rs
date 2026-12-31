@@ -2,6 +2,13 @@
 use super::*;
 use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
 use std::io::{Read, Write};
+use std::sync::atomic::AtomicBool;
+use std::thread::JoinHandle;
+use std::time::Instant;
+
+/// Tabs being closed. The app waits for these when it quits, so nothing is left running.
+static CLOSING: Mutex<Vec<JoinHandle<()>>> = Mutex::new(vec![]);
+type Spot = (u16, u16);
 
 pub struct Terminal {
     pub number: usize,
@@ -9,11 +16,17 @@ pub struct Terminal {
     pub project: String,
     pub helper: bool,
     pub child: Box<dyn portable_pty::Child + Send + Sync>,
-    master: Box<dyn MasterPty + Send>,
+    /// None once it has ended, which also ends the hidden console behind it.
+    master: Option<Box<dyn MasterPty + Send>>,
     screen: Arc<Mutex<vt100::Parser>>,
     input: Sender<Vec<u8>>,
-    draft: String,
+    /// Where a drag started and where it is now, as row and column.
+    selected: Option<(Spot, Spot)>,
     focus: bool,
+    /// Set when something was printed since the last look for pictures.
+    printed: Arc<AtomicBool>,
+    looked: Instant,
+    found: Arc<Mutex<Vec<PathBuf>>>,
     size: (u16, u16),
     scroll: f32,
     pub exited: Option<String>,
@@ -66,6 +79,8 @@ impl Terminal {
         drop(pair.slave);
         let screen = Arc::new(Mutex::new(vt100::Parser::new(32, 100, 2500)));
         let parser = screen.clone();
+        let printed = Arc::new(AtomicBool::new(false));
+        let news = printed.clone();
         let (input, rx) = channel::<Vec<u8>>();
         let reply = input.clone();
         std::thread::spawn(move || {
@@ -96,6 +111,7 @@ impl Terminal {
                 }
                 p.process(&buf[..n]);
                 drop(p);
+                news.store(true, Ordering::Relaxed);
                 ctx.request_repaint();
             }
         });
@@ -107,11 +123,14 @@ impl Terminal {
                 helper: account.is_none(),
                 project: project.into(),
                 child,
-                master: pair.master,
+                master: Some(pair.master),
                 screen,
                 input,
-                draft: String::new(),
+                selected: None,
                 focus: true,
+                printed,
+                looked: Instant::now(),
+                found: Default::default(),
                 size: (32, 100),
                 scroll: 0.,
                 exited: None,
@@ -119,33 +138,91 @@ impl Terminal {
         ))
     }
 
+    /// Ends the program and everything it started. That takes a moment, so it's done on another thread.
     pub fn stop(&mut self) {
-        if self.exited.is_none() {
-            let _ = self.child.kill();
-            self.exited = Some("Closed".into());
+        if self.exited.is_some() {
+            return;
+        }
+        self.exited = Some("Closed".into());
+        let (master, process, mut killer) = (self.master.take(), self.child.process_id(), self.child.clone_killer());
+        let work = std::thread::spawn(move || {
+            if let Some(process) = process {
+                stop_all_of(process);
+            }
+            let _ = killer.kill();
+            drop(master);
+        });
+        if let Ok(mut closing) = CLOSING.lock() {
+            closing.retain(|c| !c.is_finished());
+            closing.push(work);
         }
     }
+
+    /// Notes that the program ended by itself. What it printed stays readable, but its console is let go.
+    pub fn ended(&mut self) -> bool {
+        if self.exited.is_some() {
+            return false;
+        }
+        let Ok(Some(status)) = self.child.try_wait() else { return false };
+        self.exited = Some(format!("Session ended · exit {}", status.exit_code()));
+        let master = self.master.take();
+        std::thread::spawn(move || drop(master));
+        true
+    }
+
+    /// Pictures named on screen, newest last. The disk is checked on another thread.
+    pub fn pictures(&mut self, ctx: &egui::Context) -> Vec<PathBuf> {
+        if self.looked.elapsed() > Duration::from_secs(2) && self.printed.swap(false, Ordering::Relaxed) {
+            self.looked = Instant::now();
+            let words = self.screen.lock().map(|p| p.screen().contents()).unwrap_or_default();
+            let (found, folder, ctx) = (self.found.clone(), PathBuf::from(&self.project), ctx.clone());
+            std::thread::spawn(move || {
+                let new = pictures::find(&words, &folder);
+                if let Ok(mut found) = found.lock() {
+                    found.retain(|p| !new.contains(p));
+                    found.extend(new);
+                    let extra = found.len().saturating_sub(12);
+                    found.drain(..extra);
+                }
+                ctx.request_repaint();
+            });
+        }
+        self.found.lock().map(|f| f.clone()).unwrap_or_default()
+    }
+
     fn send(&self, bytes: Vec<u8>) {
         if let Ok(mut p) = self.screen.lock() {
             p.screen_mut().set_scrollback(0);
         }
         let _ = self.input.send(bytes);
     }
-    fn paste(&self, s: &str, submit: bool) {
+    fn paste(&self, s: &str) {
         let bracket = self.screen.lock().is_ok_and(|p| p.screen().bracketed_paste());
         let clean = s.replace("\r\n", "\n").replace(['\r', '\x1b', '\0'], "");
-        let mut bytes = if bracket { format!("\x1b[200~{clean}\x1b[201~") } else { clean.replace('\n', "\r") };
-        if submit {
-            bytes.push('\r');
-        }
+        let bytes = if bracket { format!("\x1b[200~{clean}\x1b[201~") } else { clean.replace('\n', "\r") };
         self.send(bytes.into_bytes());
     }
+
+    /// The selected words, or everything on screen.
+    fn words(&self, all: bool) -> String {
+        let Ok(p) = self.screen.lock() else { return String::new() };
+        match self.selected {
+            _ if all => p.screen().contents(),
+            Some(selected) => {
+                let (from, to) = in_order(selected);
+                let words = p.screen().contents_between(from.0, from.1, to.0, to.1 + 1);
+                words.lines().map(str::trim_end).collect::<Vec<_>>().join("\n")
+            }
+            None => String::new(),
+        }
+    }
+
     pub fn show(&mut self, ui: &mut Ui, accent: Color32, interactive: bool) {
         let l = look(ui);
-        let (w, h) = (ui.available_width(), (ui.available_height() - 65.).max(130.));
-        let (rect, response) = ui.allocate_exact_size(vec2(w, h), Sense::click());
+        let (w, h) = (ui.available_width(), (ui.available_height() - 12.).max(130.));
+        let (rect, response) = ui.allocate_exact_size(vec2(w, h), Sense::click_and_drag());
         let id = response.id;
-        if interactive && (self.focus || response.clicked()) {
+        if interactive && (self.focus || response.clicked() || response.drag_started()) {
             response.request_focus();
             self.focus = false;
         }
@@ -154,15 +231,34 @@ impl Terminal {
         painter.rect_filled(rect, 12., l.card);
         painter.rect_stroke(rect, 12., Stroke::new(1., if focused { accent } else { l.line }), egui::StrokeKind::Inside);
         let area = rect.shrink(12.);
-        let font = FontId::monospace(if w < 630. { 12. } else { 14. });
+        let font = FontId::monospace(if w < 420. {
+            10.5
+        } else if w < 630. {
+            12.
+        } else {
+            14.
+        });
         let cell = ui.ctx().fonts_mut(|f| vec2(f.glyph_width(&font, 'M'), f.row_height(&font).ceil() + 1.));
         let (rows, cols) =
             ((area.height() / cell.y).floor().clamp(4., 200.) as u16, (area.width() / cell.x).floor().clamp(10., 400.) as u16);
-        if self.size != (rows, cols) && self.master.resize(size(rows, cols)).is_ok() {
+        if self.size != (rows, cols) && self.master.as_ref().is_some_and(|m| m.resize(size(rows, cols)).is_ok()) {
             self.size = (rows, cols);
+            self.selected = None;
             if let Ok(mut p) = self.screen.lock() {
                 p.screen_mut().set_size(rows, cols);
             }
+        }
+        let spot = |at: egui::Pos2| {
+            let (x, y) = ((at.x - area.left()) / cell.x, (at.y - area.top()) / cell.y);
+            (y.clamp(0., f32::from(self.size.0 - 1)) as u16, x.clamp(0., f32::from(self.size.1 - 1)) as u16)
+        };
+        if response.clicked() {
+            self.selected = None;
+        }
+        if response.dragged_by(egui::PointerButton::Primary)
+            && let (Some(from), Some(to)) = ui.input(|i| (i.pointer.press_origin(), i.pointer.latest_pos()))
+        {
+            self.selected = Some((spot(from), spot(to)));
         }
         let mut application = false;
         if let Ok(mut p) = self.screen.lock() {
@@ -172,11 +268,46 @@ impl Terminal {
                 let lines = self.scroll.trunc() as i32;
                 self.scroll -= lines as f32;
                 if lines != 0 {
+                    self.selected = None;
                     screen.set_scrollback((screen.scrollback() as i32 + lines).max(0) as usize);
                 }
             }
             application = screen.application_cursor();
-            paint(&painter, area, screen, cell, &font, l, focused);
+            paint(&painter, area, screen, cell, &font, l, focused, self.selected.map(in_order));
+        }
+        response.context_menu(|ui| {
+            for (name, usable) in
+                [("Copy", self.selected.is_some()), ("Copy all on screen", true), ("Paste", self.exited.is_none())]
+            {
+                if ui.add_enabled(usable, egui::Button::new(name)).clicked() {
+                    if name == "Paste" {
+                        self.focus = true;
+                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+                    } else {
+                        ui.ctx().copy_text(self.words(name != "Copy"));
+                    }
+                    ui.close();
+                }
+            }
+        });
+        if focused && self.selected.is_some() && ui.input(|i| i.events.contains(&egui::Event::Copy)) {
+            ui.ctx().copy_text(self.words(false));
+            self.selected = None;
+            return; // so the same Ctrl+C doesn't also interrupt the program
+        }
+        if let Some(exit) = &self.exited {
+            let words = painter.layout_no_wrap(exit.clone(), FontId::proportional(13.), l.soft);
+            let at = Align2::RIGHT_BOTTOM.align_size_within_rect(words.size(), area);
+            painter.rect_filled(at.expand2(vec2(10., 5.)), 9., l.raised);
+            painter.galley(at.min, words, l.soft);
+        }
+        if interactive && self.exited.is_none() {
+            let dropped = ui.input(|i| i.raw.dropped_files.clone());
+            let paths: Vec<_> = dropped.iter().map(|f| format!("\"{}\"", f.path().display())).collect();
+            if !paths.is_empty() {
+                self.paste(&(paths.join(" ") + " "));
+                self.focus = true;
+            }
         }
         if focused && self.exited.is_none() {
             ui.memory_mut(|m| {
@@ -185,51 +316,47 @@ impl Terminal {
                     egui::EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: true },
                 )
             });
-            for event in ui.input(|i| i.events.clone()) {
-                match event {
-                    egui::Event::Text(s) => self.send(s.into_bytes()),
-                    egui::Event::Paste(s) => self.paste(&s, false),
-                    egui::Event::Copy => self.send(vec![3]),
-                    egui::Event::Key { key, pressed: true, modifiers, .. } => {
-                        if let Some(bytes) = key_bytes(key, modifiers, application) {
-                            self.send(bytes);
-                        }
+            let (events, held) = ui.input(|i| (i.events.clone(), i.modifiers));
+            for event in events {
+                let bytes = match event {
+                    egui::Event::Text(s) if held.alt => format!("\x1b{s}").into_bytes(),
+                    egui::Event::Text(s) => s.into_bytes(),
+                    egui::Event::Paste(s) => {
+                        self.paste(&s);
+                        continue;
                     }
-                    _ => (),
-                }
+                    // The program reads the picture itself. Claude Code listens for Alt+V on Windows, the others for Ctrl+V.
+                    egui::Event::PasteImage(_) if !self.helper && cfg!(windows) => b"\x1bv".to_vec(),
+                    egui::Event::PasteImage(_) => vec![22],
+                    egui::Event::Copy => vec![3],
+                    egui::Event::Cut => vec![24],
+                    egui::Event::Key { key: egui::Key::V, pressed: true, modifiers: m, .. } if m.ctrl && m.shift && !m.alt => {
+                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+                        continue;
+                    }
+                    egui::Event::Key { key, pressed: true, modifiers, .. } => match key_bytes(key, modifiers, application) {
+                        Some(bytes) => bytes,
+                        None => continue,
+                    },
+                    _ => continue,
+                };
+                self.selected = None;
+                self.send(bytes);
             }
         }
-        ui.add_space(3.);
-        ui.horizontal(|ui| {
-            if let Some(exit) = &self.exited {
-                ui.label(plain(exit, 13., l.soft));
-            } else {
-                let edit = ui.add(
-                    egui::TextEdit::singleline(&mut self.draft)
-                        .id_salt("reply")
-                        .hint_text("Reply in this session…")
-                        .font(FontId::proportional(14.))
-                        .margin(Margin::symmetric(12, 9))
-                        .desired_width((ui.available_width() - 195.).max(60.)),
-                );
-                let submit = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                if (button(ui, "Send", Some(accent)) || submit) && !self.draft.trim().is_empty() {
-                    let draft = std::mem::take(&mut self.draft);
-                    self.paste(&draft, true);
-                    edit.request_focus();
-                }
-                if button(ui, "Esc", None) {
-                    self.send(vec![27]);
-                    response.request_focus();
-                }
-            }
-            if button(ui, "Copy", None)
-                && let Ok(p) = self.screen.lock()
-            {
-                ui.ctx().copy_text(p.screen().contents());
-            }
-        });
     }
+}
+
+/// Waits for closed tabs to finish closing.
+pub fn finish() {
+    let closing = CLOSING.lock().map(|mut c| std::mem::take(&mut *c)).unwrap_or_default();
+    for work in closing {
+        let _ = work.join();
+    }
+}
+
+fn in_order((a, b): (Spot, Spot)) -> (Spot, Spot) {
+    if a <= b { (a, b) } else { (b, a) }
 }
 
 impl Drop for Terminal {
@@ -241,33 +368,49 @@ impl Drop for Terminal {
 fn key_bytes(key: egui::Key, m: egui::Modifiers, application: bool) -> Option<Vec<u8>> {
     use egui::Key::*;
     if m.ctrl && (A..=Z).contains(&key) {
-        if matches!(key, C | V) {
+        if matches!(key, C | V) && !m.alt {
             return None;
         }
-        return Some(vec![key as u8 - A as u8 + 1]);
+        let code = key as u8 - A as u8 + 1;
+        return Some(if m.alt { vec![27, code] } else { vec![code] });
     }
-    let seq = match key {
-        Enter if m.shift => "\x1b\r",
-        Enter => "\r",
-        Escape => "\x1b",
-        Backspace => "\x7f",
-        Tab if m.shift => "\x1b[Z",
-        Tab => "\t",
-        ArrowUp => "\x1b[A",
-        ArrowDown => "\x1b[B",
-        ArrowRight => "\x1b[C",
-        ArrowLeft => "\x1b[D",
-        Delete => "\x1b[3~",
-        Home => "\x1b[H",
-        End => "\x1b[F",
-        PageUp => "\x1b[5~",
-        PageDown => "\x1b[6~",
-        _ => return None,
+    // Ctrl, Alt or Shift with these keys is sent as a number after the key's own code.
+    let held = 1 + u8::from(m.shift) + 2 * u8::from(m.alt) + 4 * u8::from(m.ctrl);
+    let (code, end) = match key {
+        ArrowUp => ("1", 'A'),
+        ArrowDown => ("1", 'B'),
+        ArrowRight => ("1", 'C'),
+        ArrowLeft => ("1", 'D'),
+        Home => ("1", 'H'),
+        End => ("1", 'F'),
+        Delete => ("3", '~'),
+        PageUp => ("5", '~'),
+        PageDown => ("6", '~'),
+        _ => {
+            let seq = match key {
+                Enter if m.shift || m.alt => "\x1b\r",
+                Enter => "\r",
+                Escape => "\x1b",
+                Backspace if m.ctrl => "\x17",
+                Backspace if m.alt => "\x1b\x7f",
+                Backspace => "\x7f",
+                Tab if m.shift => "\x1b[Z",
+                Tab => "\t",
+                _ => return None,
+            };
+            return Some(seq.into());
+        }
     };
-    if application && matches!(key, ArrowUp | ArrowDown | ArrowRight | ArrowLeft) {
-        return Some(seq.replace('[', "O").into_bytes());
-    }
-    Some(seq.as_bytes().to_vec())
+    let seq = if held > 1 {
+        format!("\x1b[{code};{held}{end}")
+    } else if end == '~' {
+        format!("\x1b[{code}~")
+    } else if application && matches!(key, ArrowUp | ArrowDown | ArrowLeft | ArrowRight) {
+        format!("\x1bO{end}")
+    } else {
+        format!("\x1b[{end}")
+    };
+    Some(seq.into_bytes())
 }
 
 fn colour(c: vt100::Color, default: Color32) -> Color32 {
@@ -286,8 +429,30 @@ fn colour(c: vt100::Color, default: Color32) -> Color32 {
         }
     }
 }
-fn paint(painter: &egui::Painter, area: egui::Rect, s: &vt100::Screen, cell: egui::Vec2, font: &FontId, l: Look, focused: bool) {
+fn brightness(c: Color32) -> f32 {
+    0.3 * f32::from(c.r()) + 0.59 * f32::from(c.g()) + 0.11 * f32::from(c.b())
+}
+
+/// Programs pick colours for a dark screen. On a light one, pale words are darkened but keep their colour.
+fn readable(c: Color32) -> Color32 {
+    let by = (105. / brightness(c).max(1.)).min(1.);
+    let [r, g, b] = [c.r(), c.g(), c.b()].map(|v| (f32::from(v) * by) as u8);
+    Color32::from_rgb(r, g, b)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint(
+    painter: &egui::Painter,
+    area: egui::Rect,
+    s: &vt100::Screen,
+    cell: egui::Vec2,
+    font: &FontId,
+    l: Look,
+    focused: bool,
+    selected: Option<(Spot, Spot)>,
+) {
     let (rows, cols) = s.size();
+    let on_light = brightness(l.card) > 128.;
     let pos = |y: u16, x: u16| area.min + vec2(x as f32 * cell.x, y as f32 * cell.y);
     for y in 0..rows {
         let mut run = String::new();
@@ -301,6 +466,12 @@ fn paint(painter: &egui::Painter, area: egui::Rect, s: &vt100::Screen, cell: egu
             }
             if c.dim() {
                 fg = fg.lerp_to_gamma(bg, 0.35);
+            }
+            if selected.is_some_and(|(from, to)| (from..=to).contains(&(y, x))) {
+                bg = bg.lerp_to_gamma(accent(), 0.45);
+            }
+            if on_light && bg == l.card {
+                fg = readable(fg);
             }
             let at = pos(y, x);
             if bg != l.card {
@@ -346,6 +517,15 @@ mod tests {
         assert_eq!(key_bytes(egui::Key::ArrowUp, m, true).unwrap(), b"\x1bOA");
         assert_eq!(key_bytes(egui::Key::ArrowDown, m, false).unwrap(), b"\x1b[B");
         assert_eq!(key_bytes(egui::Key::D, egui::Modifiers::CTRL, false).unwrap(), [4]);
+        let with = |m: egui::Modifiers, key| String::from_utf8(key_bytes(key, m, true).unwrap()).unwrap();
+        assert_eq!(with(egui::Modifiers::CTRL, egui::Key::ArrowLeft), "\x1b[1;5D");
+        assert_eq!(with(egui::Modifiers::SHIFT, egui::Key::Delete), "\x1b[3;2~");
+        assert_eq!(with(egui::Modifiers::CTRL | egui::Modifiers::ALT, egui::Key::D), "\x1b\x04");
+        assert_eq!(with(m, egui::Key::Home), "\x1b[H");
+        assert!(key_bytes(egui::Key::V, egui::Modifiers::ALT, false).is_none()); // sent as text instead
+        assert_eq!(readable(Color32::BLACK), Color32::BLACK);
+        assert!((100. ..106.).contains(&brightness(readable(rgb(0xF6F7FB)))));
+        assert_eq!(in_order(((2, 1), (1, 9))), ((1, 9), (2, 1)));
         let mut p = vt100::Parser::new(5, 20, 32);
         p.process(b"old\r\x1b[2K\x1b[32mnew\x1b[0m");
         assert_eq!(p.screen().contents(), "new");
@@ -355,7 +535,8 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn console_fixture() {
-        if std::env::var("SHIFTOVER_WINDOW").is_err() {
+        // Only when the test below starts it. The variable alone is also set when tests run inside a Shiftover tab.
+        if std::env::var("SHIFTOVER_WINDOW").is_err() || !std::env::args().any(|a| a == "--exact") {
             return;
         }
         println!("fixture-ready");
@@ -365,24 +546,52 @@ mod tests {
     }
 
     #[cfg(windows)]
+    fn wait(term: &Terminal, words: &str) {
+        for _ in 0..400 {
+            if term.words(true).contains(words) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        panic!("missing {words}: {}", term.words(true));
+    }
+
+    #[cfg(windows)]
     #[test]
     fn windows_terminal_reads_and_writes() {
         let exe = std::env::current_exe().unwrap();
         let args = [exe.display().to_string(), "--exact".into(), "terminal::tests::console_fixture".into(), "--nocapture".into()];
-        let (_, term) =
+        let (_, mut term) =
             Terminal::spawn(egui::Context::default(), "test", &args, exe.parent().unwrap().to_str().unwrap(), None).unwrap();
-        let wait = |words: &str| {
-            for _ in 0..200 {
-                if term.screen.lock().unwrap().screen().contents().contains(words) {
-                    return;
-                }
-                std::thread::sleep(Duration::from_millis(50));
+        wait(&term, "fixture-ready");
+        term.master.as_ref().unwrap().resize(size(28, 88)).unwrap();
+        term.paste("hello");
+        term.send(vec![13]);
+        wait(&term, "answer=HELLO");
+        for _ in 0..100 {
+            if term.ended() {
+                break;
             }
-            panic!("missing {words}: {}", term.screen.lock().unwrap().screen().contents());
-        };
-        wait("fixture-ready");
-        term.master.resize(size(28, 88)).unwrap();
-        term.paste("hello", true);
-        wait("answer=HELLO");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(term.exited.is_some() && term.master.is_none());
+        assert!(term.words(true).contains("answer=HELLO"));
+    }
+
+    /// Closing a tab has to end what its program started too, and let go of the thread and memory behind it.
+    #[cfg(windows)]
+    #[test]
+    fn closing_ends_everything_and_lets_go() {
+        let folder = std::env::temp_dir().display().to_string();
+        let args = ["cmd.exe", "/c", "ping -n 60 127.0.0.1"].map(str::to_owned);
+        let mut screens = vec![];
+        for _ in 0..5 {
+            let (_, term) = Terminal::spawn(egui::Context::default(), "test", &args, &folder, None).unwrap();
+            wait(&term, "127.0.0.1");
+            screens.push(Arc::downgrade(&term.screen));
+        }
+        finish();
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(screens.iter().all(|s| s.upgrade().is_none()), "a closed tab is still in memory");
     }
 }

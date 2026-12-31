@@ -112,9 +112,13 @@ pub fn find_servers(typed: &str) -> Res<Vec<Server>> {
 
 /// The real path of something in the project. Links and ".." that lead outside are refused.
 fn inside(root: &Path, asked: &str) -> Res<PathBuf> {
+    if crate::on_network(asked) || asked.contains('?') {
+        return Err("That path isn't allowed.".into());
+    }
     let mut near = root.join(asked);
     let mut rest = vec![];
-    while !near.exists() {
+    // Unlike exists(), this also sees a link whose target is missing, so nothing can be created through one.
+    while near.symlink_metadata().is_err() {
         match near.components().next_back() {
             Some(Component::Normal(name)) => {
                 let shown = name.to_string_lossy();
@@ -171,7 +175,11 @@ fn use_tool(root: &Path, edit: bool, name: &str, args: &Value) -> Res<String> {
             Ok(found.join("\n"))
         }
         "read_file" => {
-            let content = String::from_utf8_lossy(&fs::read(inside(root, path)?).map_err(|e| e.to_string())?).into_owned();
+            let file = inside(root, path)?;
+            if fs::metadata(&file).is_ok_and(|m| m.len() > 20_000_000) {
+                return Err("That file is too big to read. Use search instead.".into());
+            }
+            let content = String::from_utf8_lossy(&fs::read(file).map_err(|e| e.to_string())?).into_owned();
             let from = args["from_line"].as_u64().unwrap_or(1).max(1) as usize;
             let part = content.lines().skip(from - 1).take(400).collect::<Vec<_>>().join("\n");
             let total = content.lines().count();
@@ -201,12 +209,13 @@ fn use_tool(root: &Path, edit: bool, name: &str, args: &Value) -> Res<String> {
             Ok(if hits.is_empty() { "Nothing found.".into() } else { hits.join("\n") })
         }
         "replace_in_file" if edit => {
-            let (file, old) = (writable(root, path)?, text(args, "old"));
+            let file = writable(root, path)?;
             let content = fs::read_to_string(&file).map_err(|e| e.to_string())?;
-            match if old.is_empty() { 0 } else { content.matches(old).count() } {
-                1 => fs::write(&file, content.replacen(old, text(args, "new"), 1))
-                    .map(|()| "Changed.".into())
-                    .map_err(|e| e.to_string()),
+            // read_file shows plain line endings, so they're put back to what the file uses.
+            let ending = if content.contains("\r\n") { "\r\n" } else { "\n" };
+            let [old, new] = ["old", "new"].map(|key| text(args, key).replace("\r\n", "\n").replace('\n', ending));
+            match if old.is_empty() { 0 } else { content.matches(&old).count() } {
+                1 => fs::write(&file, content.replacen(&old, &new, 1)).map(|()| "Changed.".into()).map_err(|e| e.to_string()),
                 0 => Err("The old text isn't in the file. Read it again and copy the text exactly.".into()),
                 _ => Err("The old text appears more than once. Include more lines around it.".into()),
             }

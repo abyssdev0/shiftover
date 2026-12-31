@@ -1,7 +1,10 @@
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 //! The Shiftover window.
+mod dash;
+mod gallery;
 mod notify;
 mod terminal;
+mod themes;
 mod workspace;
 
 use eframe::egui::{
@@ -12,6 +15,7 @@ use shiftover::history::{Chat, History, same_folder};
 use shiftover::*;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -37,27 +41,26 @@ struct Look {
     soft: Color32,
 }
 
-const LIGHT: Look = Look {
-    page: rgb(0xF3F4F7),
-    side: rgb(0xFAFBFC),
-    card: rgb(0xFFFFFF),
-    raised: rgb(0xEDEFF3),
-    line: rgb(0xE3E6EB),
-    ink: rgb(0x1A1D23),
-    soft: rgb(0x656D7B),
-};
-const DARK: Look = Look {
-    page: rgb(0x121418),
-    side: rgb(0x171A1F),
-    card: rgb(0x1D2127),
-    raised: rgb(0x2A2F38),
-    line: rgb(0x2A2F37),
-    ink: rgb(0xE9ECF1),
-    soft: rgb(0x98A1B0),
-};
+/// The chosen theme's place in the list. It's the same for the whole window.
+static THEME: AtomicUsize = AtomicUsize::new(0);
+
+fn theme() -> &'static themes::Theme {
+    static ALL: [themes::Theme; themes::THEMES.len()] = themes::THEMES;
+    &ALL[THEME.load(Ordering::Relaxed) % ALL.len()]
+}
+
+fn accent() -> Color32 {
+    theme().accent
+}
 
 fn look(ui: &Ui) -> Look {
-    if ui.visuals().dark_mode { DARK } else { LIGHT }
+    if ui.visuals().dark_mode { theme().dark } else { theme().light }
+}
+
+/// Switches the whole window to a theme. An unknown name means the first one.
+fn use_theme(ctx: &egui::Context, id: &str) {
+    THEME.store(themes::THEMES.iter().position(|t| t.id == id).unwrap_or(0), Ordering::Relaxed);
+    paint_window(ctx);
 }
 
 fn setup(ctx: &egui::Context) {
@@ -74,7 +77,10 @@ fn setup(ctx: &egui::Context) {
         .families
         .insert(egui::FontFamily::Name("bold".into()), std::iter::once("inter-bold".to_owned()).chain(fallback).collect());
     ctx.set_fonts(fonts);
-    for (theme, look) in [(egui::Theme::Light, LIGHT), (egui::Theme::Dark, DARK)] {
+}
+
+fn paint_window(ctx: &egui::Context) {
+    for (theme, look) in [(egui::Theme::Light, theme().light), (egui::Theme::Dark, theme().dark)] {
         ctx.style_mut_of(theme, |style| {
             style.spacing.item_spacing = vec2(8.0, 8.0);
             style.spacing.interact_size.y = 24.0;
@@ -85,7 +91,7 @@ fn setup(ctx: &egui::Context) {
             style.visuals.window_stroke = Stroke::new(1.0, look.line);
             style.visuals.override_text_color = Some(look.ink);
             style.visuals.text_edit_bg_color = Some(look.raised);
-            style.visuals.selection.bg_fill = PEOPLE[0].gamma_multiply(0.45);
+            style.visuals.selection.bg_fill = accent().gamma_multiply(0.45);
             for state in
                 [&mut style.visuals.widgets.inactive, &mut style.visuals.widgets.hovered, &mut style.visuals.widgets.active]
             {
@@ -144,9 +150,9 @@ fn toggle(ui: &mut Ui, on: &mut bool, name: &str) -> bool {
     }
     response.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, *on, name));
     let t = ui.ctx().animate_bool_responsive(response.id, *on);
-    ui.painter().rect_filled(rect, 11.0, look(ui).raised.lerp_to_gamma(PEOPLE[0], t));
+    ui.painter().rect_filled(rect, 11.0, look(ui).raised.lerp_to_gamma(accent(), t));
     if response.has_focus() {
-        ui.painter().rect_stroke(rect.expand(2.0), 13.0, Stroke::new(1.5, PEOPLE[0]), egui::StrokeKind::Outside);
+        ui.painter().rect_stroke(rect.expand(2.0), 13.0, Stroke::new(1.5, accent()), egui::StrokeKind::Outside);
     }
     ui.painter().circle_filled(rect.left_center() + vec2(11.0 + 18.0 * t, 0.0), 8.0, Color32::WHITE);
     response.on_hover_cursor(egui::CursorIcon::PointingHand).changed()
@@ -239,6 +245,7 @@ fn pill(ui: &mut Ui, words: &str, ink: Color32, back: Color32) {
 #[derive(Clone, PartialEq)]
 enum View {
     Overview,
+    Dash,
     Projects,
     Project(String),
     Account(String),
@@ -252,6 +259,8 @@ struct Snapshot {
     jobs: Vec<Value>,
     usage: HashMap<String, Usage>,
     codex: Usage,
+    /// Chats that carry on somewhere else now.
+    moved: HashSet<String>,
 }
 
 #[derive(Clone)]
@@ -289,7 +298,8 @@ struct App {
     config: Config,
     session_instructions: String,
     view: View,
-    shared: Arc<Mutex<Snapshot>>,
+    /// The newest reading, until the window has taken it.
+    shared: Arc<Mutex<Option<Snapshot>>>,
     snap: Snapshot,
     plans: HashMap<String, (String, String)>,
     plans_at: f64,
@@ -298,10 +308,17 @@ struct App {
     windows: HashMap<String, terminal::Terminal>,
     selected: HashMap<(bool, String), String>,
     reveal_tab: Option<String>,
+    /// Terminals left out of the Dash.
+    windows_off: HashSet<String>,
     details: bool,
     quitting: bool,
     ctx: egui::Context,
     closing: Vec<Closing>,
+    gallery: gallery::Gallery,
+    /// Whether each helper's program is installed, and when that was checked.
+    installed: HashMap<String, (bool, f64)>,
+    /// Shows every effort and model button on the Overview.
+    choosing: bool,
     offered: Option<String>,
     /// Whose effort and model the Overview is showing. None means the shared ones.
     style_of: Option<String>,
@@ -329,22 +346,33 @@ struct App {
 impl App {
     fn new(ctx: &egui::Context) -> Self {
         setup(ctx);
+        let config = Config::load();
+        use_theme(ctx, &config.theme);
         tidy();
-        let shared = Arc::new(Mutex::new(Snapshot::default()));
+        let shared = Arc::new(Mutex::new(None));
         let (writer, waker) = (shared.clone(), ctx.clone());
         std::thread::spawn(move || {
+            let (mut codex, mut codex_at) = (Usage::default(), 0.0);
             loop {
                 let at = now();
-                let sessions = load_sessions(8.0 * 86_400.0, at);
-                let usage = Config::load().accounts.iter().map(|a| (a.id.clone(), account_usage(&a.id, &sessions, at))).collect();
+                let mut sessions = load_sessions(31.0 * 86_400.0, at);
+                let moved = handed_over(&sessions);
+                sessions.retain(|s| at - num(s, "seen") < 8.0 * 86_400.0);
+                let config = Config::load();
+                // Its logs are big, and the numbers in them only change after a reply.
+                if at - codex_at > 30.0 && config.helpers.iter().any(|h| h.kind == "codex") {
+                    (codex, codex_at) = (codex_usage(None, at), at);
+                }
+                let usage = config.accounts.iter().map(|a| (a.id.clone(), account_usage(&a.id, &sessions, at))).collect();
                 let fresh = Snapshot {
                     usage,
                     jobs: load_jobs(at),
-                    codex: codex_usage(None, at),
+                    codex,
+                    moved,
                     sessions: sessions.into_iter().filter(|s| at - num(s, "seen") < 86_400.0).collect(),
                 };
                 if let Ok(mut shared) = writer.lock() {
-                    *shared = fresh;
+                    *shared = Some(fresh);
                 }
                 waker.request_repaint();
                 std::thread::sleep(Duration::from_millis(1200));
@@ -360,7 +388,7 @@ impl App {
             }
         });
         Self {
-            config: Config::load(),
+            config,
             session_instructions: instructions(),
             view: View::Overview,
             shared,
@@ -371,10 +399,14 @@ impl App {
             windows: HashMap::new(),
             selected: HashMap::new(),
             reveal_tab: None,
+            windows_off: HashSet::new(),
             details: false,
             quitting: false,
             ctx: ctx.clone(),
             closing: vec![],
+            gallery: gallery::Gallery::new(ctx),
+            installed: HashMap::new(),
+            choosing: false,
             offered: None,
             style_of: None,
             told: load_told(now()),
@@ -456,7 +488,7 @@ impl App {
             };
             ui.label(plain(words, 12.0, look.soft));
             let recent = now() - self.asked.get(&account.id).copied().unwrap_or(0.0) < 15.0;
-            let link = egui::Label::new(bold("Refresh", 12.0, PEOPLE[0])).sense(Sense::click());
+            let link = egui::Label::new(bold("Refresh", 12.0, accent())).sense(Sense::click());
             if ui.add(link).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() && !recent {
                 self.refresh_usage(account, &ui.ctx().clone());
             }
@@ -484,14 +516,18 @@ impl App {
 
     fn close_old_windows(&mut self) {
         for closing in std::mem::take(&mut self.closing) {
-            match close_step(&closing, &self.snap.sessions) {
+            let window = text(&closing.chat, "window").to_owned();
+            match close_step(&closing, &self.snap.sessions, self.config.close_busy) {
                 Close::Wait => self.closing.push(closing),
-                Close::Keep => {}
+                Close::Keep => {
+                    // It ended by itself first, so there's only an empty tab left.
+                    if self.windows.get(&window).is_some_and(|t| t.exited.is_some()) {
+                        self.close_window(&window);
+                    }
+                }
                 Close::Now => {
-                    if let Some(term) = self.windows.get_mut(text(&closing.chat, "window")) {
-                        term.stop();
-                        self.end_chats(text(&closing.chat, "window"));
-                        self.note = "The old window is closed. Its chat is still saved under Projects.".into();
+                    if self.close_window(&window) {
+                        self.note = "The old tab is closed. Its chat is still saved under Projects.".into();
                     }
                 }
             }
@@ -510,10 +546,7 @@ impl App {
     fn notice_closed_windows(&mut self) {
         let mut gone = vec![];
         for (id, t) in &mut self.windows {
-            if t.exited.is_none()
-                && let Ok(Some(status)) = t.child.try_wait()
-            {
-                t.exited = Some(format!("Session ended · exit {}", status.exit_code()));
+            if t.ended() {
                 gone.push(id.clone());
             }
         }
@@ -562,21 +595,33 @@ impl App {
                     helper.id.clone(),
                 ]
             }),
-            kind => find_program(kind).map(|p| {
-                let mut args = vec![p.to_string_lossy().into_owned()];
-                if kind == "codex" {
-                    args.extend(["--sandbox".into(), if helper.edit { "workspace-write" } else { "read-only" }.into()]);
-                }
-                if kind == "gemini" {
-                    args.extend(["--approval-mode".into(), if helper.edit { "auto_edit" } else { "plan" }.into()]);
-                }
-                args
-            }),
+            kind => {
+                helpers::tool(kind).ok_or_else(|| format!("{} isn't a helper this version knows.", helper.name)).and_then(|t| {
+                    let program = find_program(t.program)
+                        .map_err(|_| format!("{} isn't installed. Run this, then restart Shiftover:\n\n{}", t.name, t.install))?;
+                    let words = t.open[usize::from(helper.edit)].iter().map(|a| (*a).to_owned());
+                    Ok(std::iter::once(program.to_string_lossy().into_owned()).chain(words).collect())
+                })
+            }
         };
         let project = self.config.project.clone();
         if let Err(error) = args.and_then(|args| self.launch(&args, &project, &helper.id, None)) {
             self.fail(error);
         }
+    }
+
+    fn is_installed(&mut self, program: &str) -> bool {
+        let known = self.installed.get(program).copied().filter(|(_, at)| now() - at < 10.0);
+        let (found, _) = known.unwrap_or_else(|| (find_program(program).is_ok(), now()));
+        if known.is_none() {
+            self.installed.insert(program.to_owned(), (found, now()));
+        }
+        found
+    }
+
+    /// Saved chats worth continuing. One that was handed over carries on somewhere else.
+    fn open_chats(&self) -> impl Iterator<Item = &Chat> {
+        self.chats.iter().flatten().filter(|c| !self.snap.moved.contains(&c.id))
     }
 
     /// `target` None means the other account with the most room left.
@@ -627,7 +672,9 @@ impl App {
     }
 
     fn chats_in(&self, project: &str) -> Vec<Chat> {
-        self.chats.iter().flatten().filter(|c| same_folder(&c.project, project)).cloned().collect()
+        let mut chats: Vec<_> = self.chats.iter().flatten().filter(|c| same_folder(&c.project, project)).cloned().collect();
+        chats.sort_by_key(|c| self.snap.moved.contains(&c.id));
+        chats
     }
 
     fn continue_chat(&mut self, chat: &Chat) {
@@ -675,12 +722,13 @@ impl App {
     }
 
     fn move_latest(&mut self, account: &Account, same: bool) {
-        let chat = self.chats.iter().flatten().find(|c| c.account == account.id && same_folder(&c.project, &self.config.project));
+        let chat = self.open_chats().find(|c| c.account == account.id && same_folder(&c.project, &self.config.project));
         let target = same.then(|| account.clone());
         if let Some(chat) = chat.cloned() {
             return self.move_chat(&chat, target);
         }
-        match latest_session(&account.id, &self.snap.sessions).cloned() {
+        let latest = latest_session(&account.id, &self.snap.sessions).filter(|s| num(s, "handed_over") == 0.0);
+        match latest.cloned() {
             Some(session) => self.request_handover(Some(session), target),
             None if same => {
                 let project = self.config.project.clone();
@@ -752,9 +800,10 @@ impl App {
     }
 
     fn update(&mut self, ctx: &egui::Context) {
-        if let Ok(shared) = self.shared.lock() {
-            self.snap = shared.clone();
+        if let Some(fresh) = self.shared.lock().ok().and_then(|mut shared| shared.take()) {
+            self.snap = fresh;
         }
+        self.gallery.update(ctx);
         self.notice_closed_windows();
         presume_closed(&mut self.snap.sessions, &|window| self.windows.get(window).is_some_and(|t| t.exited.is_none()), now());
         let settled = self.snap.sessions.iter().filter(|s| s["settled"].as_bool() == Some(true));
@@ -832,7 +881,9 @@ impl App {
         } else if now() - self.note_shown.1 > 15.0 {
             self.note.clear();
         }
-        if now() - self.plans_at > 120.0 {
+        // This starts a program for each account, so it's only frequent while someone may be signing in.
+        let signing_in = self.config.accounts.iter().any(|a| !self.signed_in(&a.id));
+        if now() - self.plans_at > if signing_in { 60.0 } else { 900.0 } {
             self.plans_at = now();
             let (accounts, send) = (self.config.accounts.clone(), self.send.clone());
             std::thread::spawn(move || {
@@ -958,6 +1009,7 @@ impl App {
         });
         ui.add_space(12.0);
         self.nav(ui, View::Overview, "Overview", "", None, false);
+        self.nav(ui, View::Dash, "Dash", "", None, false);
         self.nav(ui, View::Projects, "Projects", "", None, false);
         let heading = |ui: &mut Ui, words: &str| {
             ui.add_space(12.0);
@@ -966,50 +1018,55 @@ impl App {
                 ui.label(plain(words, 12.0, look.soft));
             });
         };
-        heading(ui, "Accounts");
-        for account in self.config.accounts.clone() {
-            let state = self.state_of(&account.id);
-            let detail = self
-                .snap
-                .usage
-                .get(&account.id)
-                .and_then(|u| u.week)
-                .map_or(state.to_owned(), |w| format!("{state}, week {:.0}%", w.used));
-            self.nav(
-                ui,
-                View::Account(account.id.clone()),
-                &account.name,
-                &detail,
-                Some(self.colour(&account.id)),
-                state == "Working",
-            );
-        }
-        heading(ui, "Helpers");
-        for helper in self.config.helpers.clone() {
-            let running = self.snap.jobs.iter().any(|j| text(j, "helper") == helper.id && text(j, "status") == "running");
-            let attached = self.windows.values().any(|t| t.helper && t.owner == helper.id && t.exited.is_none());
-            let detail = if running {
-                "Working".into()
-            } else if attached {
-                "Terminal open".into()
-            } else {
-                match self.models.get(&helper.id).filter(|_| helper.kind == "local") {
-                    Some(Ok(models)) => format!("{} models", models.len()),
-                    Some(Err(_)) => "Offline".into(),
-                    None => "Idle".to_owned(),
-                }
-            };
-            self.nav(
-                ui,
-                View::Helper(helper.id.clone()),
-                &helper.name,
-                &detail,
-                Some(if attached { GOOD } else { look.soft }),
-                running,
-            );
-        }
         ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
             self.nav(ui, View::Settings, "Settings", "", None, false);
+            ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                ScrollArea::vertical().id_salt("people").auto_shrink([false, false]).show(ui, |ui| {
+                    heading(ui, "Accounts");
+                    for account in self.config.accounts.clone() {
+                        let state = self.state_of(&account.id);
+                        let detail = self
+                            .snap
+                            .usage
+                            .get(&account.id)
+                            .and_then(|u| u.week)
+                            .map_or(state.to_owned(), |w| format!("{state}, week {:.0}%", w.used));
+                        self.nav(
+                            ui,
+                            View::Account(account.id.clone()),
+                            &account.name,
+                            &detail,
+                            Some(self.colour(&account.id)),
+                            state == "Working",
+                        );
+                    }
+                    heading(ui, "Helpers");
+                    for helper in self.config.helpers.clone() {
+                        let running =
+                            self.snap.jobs.iter().any(|j| text(j, "helper") == helper.id && text(j, "status") == "running");
+                        let attached = self.windows.values().any(|t| t.helper && t.owner == helper.id && t.exited.is_none());
+                        let detail = if running {
+                            "Working".into()
+                        } else if attached {
+                            "Terminal open".into()
+                        } else {
+                            match self.models.get(&helper.id).filter(|_| helper.kind == "local") {
+                                Some(Ok(models)) => format!("{} models", models.len()),
+                                Some(Err(_)) => "Offline".into(),
+                                None => "Idle".to_owned(),
+                            }
+                        };
+                        self.nav(
+                            ui,
+                            View::Helper(helper.id.clone()),
+                            &helper.name,
+                            &detail,
+                            Some(if attached { GOOD } else { look.soft }),
+                            running,
+                        );
+                    }
+                });
+            });
         });
     }
 
@@ -1149,7 +1206,7 @@ impl App {
         }
         let shown = self.style_of.clone().filter(|id| self.config.accounts.iter().any(|a| a.id == *id));
         self.thinking_card(ui, shown.as_deref(), true);
-        let recent: Vec<Chat> = self.chats.iter().flatten().take(3).cloned().collect();
+        let recent: Vec<Chat> = self.open_chats().take(3).cloned().collect();
         if !recent.is_empty() {
             ui.add_space(12.0);
             ui.label(bold("Pick up where you left off", 17.0, look.ink));
@@ -1167,13 +1224,34 @@ impl App {
         let look = look(ui);
         card(ui, |ui| {
             if choose {
+                ui.horizontal(|ui| {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if button(ui, if self.choosing { "Done" } else { "Change" }, None) {
+                            self.choosing = !self.choosing;
+                        }
+                        ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            ui.label(bold("New chats", 16.0, look.ink));
+                            let own = self.config.accounts.iter().filter(|a| self.config.styles.contains_key(&a.id)).count();
+                            let but = if own > 0 { format!(". {own} with their own settings") } else { String::new() };
+                            let mut words = format!("{}{but}", style_words(&self.style(None)));
+                            if let Some(first) = words.get_mut(0..1) {
+                                first.make_ascii_uppercase();
+                            }
+                            ui.add(egui::Label::new(plain(words, 13.0, look.soft)).truncate());
+                        });
+                    });
+                });
+                if !self.choosing {
+                    return;
+                }
                 ui.horizontal_wrapped(|ui| {
                     ui.add_sized(vec2(88.0, 32.0), egui::Label::new(bold("For", 14.0, look.ink)));
-                    if button(ui, "All accounts", account.is_none().then_some(PEOPLE[0])) {
+                    if button(ui, "All accounts", account.is_none().then_some(accent())) {
                         self.style_of = None;
                     }
                     for a in &self.config.accounts {
-                        if button(ui, &a.name, (account == Some(a.id.as_str())).then_some(PEOPLE[0])) {
+                        if button(ui, &a.name, (account == Some(a.id.as_str())).then_some(accent())) {
                             self.style_of = Some(a.id.clone());
                         }
                     }
@@ -1210,7 +1288,7 @@ impl App {
                     ui.add_sized(vec2(88.0, 32.0), egui::Label::new(bold(title, 14.0, look.ink)));
                     for (id, name) in choices {
                         let chosen = current == id;
-                        if !button(ui, name, chosen.then_some(PEOPLE[0])) || chosen {
+                        if !button(ui, name, chosen.then_some(accent())) || chosen {
                             continue;
                         }
                         *current = (*id).to_owned();
@@ -1271,14 +1349,15 @@ impl App {
                             let same = self.config.accounts.iter().find(|a| a.id == chat.account).cloned();
                             self.move_chat(chat, same);
                         }
-                        if button(ui, "Continue", Some(PEOPLE[0])) {
+                        if button(ui, "Continue", Some(accent())) {
                             self.continue_chat(chat);
                         }
                         ui.with_layout(Layout::top_down(Align::Min), |ui| {
                             ui.spacing_mut().item_spacing.y = 2.0;
                             ui.add(egui::Label::new(bold(&chat.title, 14.0, look.ink)).truncate());
                             let place = if show_project { format!(" in {}", folder_name(&chat.project)) } else { String::new() };
-                            let detail = format!("{}{place}, {}", self.name(&chat.account), ago(at - chat.at));
+                            let moved = if self.snap.moved.contains(&chat.id) { ", handed over" } else { "" };
+                            let detail = format!("{}{place}, {}{moved}", self.name(&chat.account), ago(at - chat.at));
                             ui.add(egui::Label::new(plain(detail, 12.5, look.soft)).truncate());
                         });
                     });
@@ -1310,8 +1389,8 @@ impl App {
                         if button(ui, "See chats", None) {
                             self.view = View::Project(folder.clone());
                         }
-                        if let Some(last) = chats.first()
-                            && button(ui, "Continue last", Some(PEOPLE[0]))
+                        if let Some(last) = chats.first().filter(|c| !self.snap.moved.contains(&c.id))
+                            && button(ui, "Continue last", Some(accent()))
                         {
                             self.continue_chat(last);
                         }
@@ -1428,7 +1507,7 @@ impl App {
                         .margin(Margin::symmetric(10, 7))
                         .font(FontId::proportional(14.0)),
                 );
-                if button(ui, if self.looking { "Looking" } else { "Connect" }, Some(PEOPLE[0])) && !self.looking {
+                if button(ui, if self.looking { "Looking" } else { "Connect" }, Some(accent())) && !self.looking {
                     self.looking = true;
                     let (send, ctx, address) = (self.send.clone(), ui.ctx().clone(), self.address.clone());
                     std::thread::spawn(move || {
@@ -1445,6 +1524,25 @@ impl App {
         });
     }
 
+    /// How to install a helper's tool if it's missing, and who its work is sent to.
+    fn tool_card(&mut self, ui: &mut Ui, helper: &Helper) {
+        let Some(tool) = helpers::tool(&helper.kind) else { return };
+        let (look, here) = (look(ui), self.is_installed(tool.program));
+        card(ui, |ui| {
+            if !here {
+                ui.label(bold(format!("{} isn't installed", tool.name), 16.0, WARN));
+                ui.label(plain("Run this in PowerShell, then restart Shiftover and open it once to sign in.", 13.0, look.soft));
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(tool.install).monospace().size(13.0).color(look.ink));
+                    if button(ui, "Copy", None) {
+                        ui.ctx().copy_text(tool.install.to_owned());
+                    }
+                });
+            }
+            ui.label(plain(format!("What it works on is sent to {}.", tool.maker), 13.0, look.soft));
+        });
+    }
+
     fn helper_page(&mut self, ui: &mut Ui, id: &str) {
         let Some(mut helper) = self.config.helpers.iter().find(|h| h.id == id).cloned() else {
             self.view = View::Overview;
@@ -1457,7 +1555,7 @@ impl App {
                 for (ui, (label, window)) in
                     columns.iter_mut().zip([("Week", self.snap.codex.week), ("5 hours", self.snap.codex.five)])
                 {
-                    card(ui, |ui| usage_line(ui, label, window, PEOPLE[0], self.config.limit_at, true, at));
+                    card(ui, |ui| usage_line(ui, label, window, accent(), self.config.limit_at, true, at));
                 }
             });
         }
@@ -1492,7 +1590,7 @@ impl App {
                         if helper.model.is_empty() { models.first().cloned().unwrap_or_default() } else { helper.model.clone() };
                     ui.horizontal_wrapped(|ui| {
                         for model in &models {
-                            if button(ui, &clip(model, 60), (*model == current).then_some(PEOPLE[0])) {
+                            if button(ui, &clip(model, 60), (*model == current).then_some(accent())) {
                                 if let Some(saved) = self.config.helpers.iter_mut().find(|h| h.id == id) {
                                     saved.model = model.clone();
                                 }
@@ -1509,10 +1607,10 @@ impl App {
                     ui.label(plain(format!("Runs: {}", helper.command.join(" ")), 13.0, look.soft));
                 } else {
                     if helper.kind == "local" {
-                        if button(ui, "Refresh", Some(PEOPLE[0])) {
+                        if button(ui, "Refresh", Some(accent())) {
                             self.models_at = 0.0;
                         }
-                    } else if button(ui, "Open", Some(PEOPLE[0])) {
+                    } else if button(ui, "Open", Some(accent())) {
                         self.open_helper(&helper);
                     }
                     ui.add_space(8.0);
@@ -1536,6 +1634,7 @@ impl App {
                 });
             })
         });
+        self.tool_card(ui, &helper);
         self.activity(ui, Some(id));
     }
 
@@ -1561,7 +1660,7 @@ impl App {
         if !self.note.is_empty() || self.busy {
             ui.horizontal(|ui| {
                 if self.busy {
-                    ui.add(egui::Spinner::new().size(16.0).color(PEOPLE[0]));
+                    ui.add(egui::Spinner::new().size(16.0).color(accent()));
                 }
                 ui.label(plain(if self.busy { "Writing the handover sheet" } else { &self.note }, 13.0, look.soft));
             });
@@ -1677,7 +1776,7 @@ impl App {
             card(ui, |ui| {
                 for job in &jobs {
                     ui.horizontal(|ui| {
-                        task_mark(ui, text(job, "status"), PEOPLE[0]);
+                        task_mark(ui, text(job, "status"), accent());
                         ui.vertical(|ui| {
                             ui.spacing_mut().item_spacing.y = 2.0;
                             ui.label(plain(clip(text(job, "title"), 80), 14.0, look.ink));
@@ -1766,7 +1865,7 @@ impl App {
                         .margin(Margin::symmetric(10, 7))
                         .font(FontId::proportional(14.0)),
                 );
-                if button(ui, "Add account", Some(PEOPLE[0])) {
+                if button(ui, "Add account", Some(accent())) {
                     if self.config.accounts.len() >= MAX_ACCOUNTS {
                         self.fail("There's room for six accounts.");
                     } else if self.new_account.trim().is_empty() {
@@ -1822,10 +1921,17 @@ impl App {
                 ui.label(plain("Close the old window after a handover", 14.0, look.ink));
             });
             ui.label(plain(
-                "Waits for the new chat to start and for background jobs to finish. Works on chats opened since Shiftover started.",
+                "Waits for the new chat to start and for background jobs to finish. The old chat stays under Projects.",
                 12.5,
                 look.soft,
             ));
+            if self.config.close_old {
+                ui.horizontal(|ui| {
+                    ui.add_space(24.0);
+                    changed |= toggle(ui, &mut self.config.close_busy, "Even if background jobs are still running");
+                    ui.label(plain("Even if background jobs are still running. This stops them.", 14.0, look.ink));
+                });
+            }
             if changed {
                 self.save();
             }
@@ -1855,18 +1961,21 @@ impl App {
         self.local_card(ui);
         card(ui, |ui| {
             ui.label(bold("Add another helper AI", 16.0, look.ink));
-            let missing = ["codex", "gemini"].iter().any(|kind| !self.config.helpers.iter().any(|h| h.kind == *kind));
-            if missing {
-                ui.horizontal(|ui| {
-                    for (kind, name) in [("codex", "ChatGPT"), ("gemini", "Gemini")] {
-                        if !self.config.helpers.iter().any(|h| h.kind == kind)
-                            && button(ui, &format!("Add {name}"), Some(PEOPLE[0]))
-                        {
-                            self.config.add_helper(name, kind);
+            let missing = |t: &&helpers::Tool| !self.config.helpers.iter().any(|h| h.kind == t.kind);
+            let missing: Vec<_> = helpers::TOOLS.iter().filter(missing).collect();
+            if !missing.is_empty() {
+                ui.horizontal_wrapped(|ui| {
+                    for tool in missing {
+                        if button(ui, tool.name, None) {
+                            let id = self.config.add_helper(tool.name, tool.kind).id.clone();
                             self.save();
+                            self.view = View::Helper(id);
+                            self.details = true;
                         }
                     }
                 });
+                ui.add_space(4.0);
+                ui.label(plain("Or any other command-line program:", 13.0, look.soft));
             }
             ui.horizontal(|ui| {
                 let edit = |value, hint: &str, width| egui::TextEdit::singleline(value).hint_text(hint.to_owned()).desired_width(width).margin(Margin::symmetric(10, 7)).font(FontId::proportional(14.0));
@@ -1893,19 +2002,34 @@ impl App {
                     (egui::ThemePreference::Light, "Light"),
                     (egui::ThemePreference::Dark, "Dark"),
                 ] {
-                    if button(ui, name, (theme == value).then_some(PEOPLE[0])) {
+                    if button(ui, name, (theme == value).then_some(accent())) {
                         theme = value;
                     }
                 }
                 if theme != before {
                     ui.ctx().set_theme(theme);
                 }
-            })
+            });
+            ui.horizontal_wrapped(|ui| {
+                for t in &themes::THEMES {
+                    let chosen = t.id == theme().id;
+                    let l = if ui.visuals().dark_mode { t.dark } else { t.light };
+                    let words = bold(t.name, 13.0, l.ink);
+                    let line = if chosen { Stroke::new(2.0, t.accent) } else { Stroke::new(1.0, look.line) };
+                    let swatch = egui::Button::new((RichText::new("●").size(15.0).color(t.accent), words));
+                    let swatch = swatch.fill(l.card).stroke(line).corner_radius(10).min_size(vec2(0.0, 34.0));
+                    if ui.add(swatch).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() && !chosen {
+                        self.config.theme = t.id.to_owned();
+                        use_theme(ui.ctx(), t.id);
+                        self.save();
+                    }
+                }
+            });
         });
     }
 
     fn dialogs(&mut self, ctx: &egui::Context) {
-        let Some(dialog) = &self.dialog else { return };
+        let Some(dialog) = &self.dialog else { return self.gallery.large_view(ctx) };
         let (mut close, mut chosen) = (false, None);
         let modal = egui::Modal::new(egui::Id::unique("dialog")).show(ctx, |ui| {
             let look = look(ui);
@@ -1916,12 +2040,12 @@ impl App {
             ui.add_space(8.0);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if let Some((yes, action)) = &dialog.confirm {
-                    if button(ui, yes, Some(PEOPLE[0])) {
+                    if button(ui, yes, Some(accent())) {
                         chosen = Some(action.clone());
                     }
                     close |= button(ui, "Cancel", None);
                 } else {
-                    close |= button(ui, "OK", Some(PEOPLE[0]));
+                    close |= button(ui, "OK", Some(accent()));
                 }
             });
         });
@@ -1968,6 +2092,10 @@ impl eframe::App for App {
                         self.workspace(ui, &id, true);
                         return;
                     }
+                    View::Dash => {
+                        self.dash(ui);
+                        return;
+                    }
                     _ => {}
                 }
                 ScrollArea::vertical().id_salt("page").auto_shrink([false, false]).show(ui, |ui| {
@@ -1976,7 +2104,7 @@ impl eframe::App for App {
                             View::Overview => self.overview(ui),
                             View::Projects => self.projects_page(ui),
                             View::Project(folder) => self.project_page(ui, &folder),
-                            View::Account(_) | View::Helper(_) => unreachable!(),
+                            View::Account(_) | View::Helper(_) | View::Dash => unreachable!(),
                             View::Settings => self.settings(ui),
                         }
                     });
@@ -1985,9 +2113,15 @@ impl eframe::App for App {
         let ctx = ui.ctx().clone();
         self.dialogs(&ctx);
     }
+
+    fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
+        self.windows.clear();
+        terminal::finish();
+    }
 }
 
 fn main() -> eframe::Result {
+    start_clean();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Shiftover")
@@ -2004,6 +2138,7 @@ fn main() -> eframe::Result {
 
             // Used by the screenshot test only.
             match std::env::var("SHIFTOVER_VIEW").as_deref() {
+                Ok("dash") => app.view = View::Dash,
                 Ok("projects") => app.view = View::Projects,
                 Ok("project") => app.view = View::Project(app.config.project.clone()),
                 Ok("settings") => app.view = View::Settings,

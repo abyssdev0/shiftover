@@ -4,6 +4,7 @@ use shiftover::*;
 use std::collections::HashSet;
 use std::io::{BufRead, Read, Write};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 const HELPER_TIMEOUT: f64 = 15.0 * 60.0;
@@ -28,46 +29,36 @@ fn statusline(account: &str) -> Res<()> {
     on_statusline(account, &data, now())
 }
 
-/// The task always goes in through stdin, never on the command line, so nothing in it can run as a command.
-fn helper_command(helper: &Helper) -> Res<Command> {
-    let (program, args): (&str, Vec<&str>) = match helper.kind.as_str() {
-        "codex" => (
-            "codex",
-            vec![
-                "exec",
-                "--sandbox",
-                if helper.edit { "workspace-write" } else { "read-only" },
-                "--skip-git-repo-check",
-                "--color",
-                "never",
-                "-",
-            ],
-        ),
-        "gemini" => (
-            "gemini",
-            vec!["--approval-mode", if helper.edit { "auto_edit" } else { "plan" }, "-p", "Do the task given on stdin."],
-        ),
-        _ => (
-            helper.command.first().ok_or("This helper has no command.")?,
-            helper.command[1..].iter().map(String::as_str).collect(),
-        ),
+/// The task goes in through stdin or a file, never on the command line, so nothing in it can run as a command.
+/// Returns the command and what to type into it.
+fn helper_command<'a>(helper: &Helper, task: &'a str, file: &std::path::Path) -> Res<(Command, &'a str)> {
+    let Some(tool) = helpers::tool(&helper.kind) else {
+        let program = helper.command.first().ok_or("This helper has no command.")?;
+        let mut command = quiet(find_program(program)?);
+        command.args(&helper.command[1..]);
+        return Ok((command, task));
     };
-    let mut command = quiet(find_program(program)?);
-    command.args(args);
-    Ok(command)
+    let mut command = quiet(find_program(tool.program)?);
+    command.args(tool.run[usize::from(helper.edit)]);
+    if tool.task == helpers::Task::File {
+        std::fs::write(file, task).map_err(|e| e.to_string())?;
+        command.arg(file);
+        return Ok((command, ""));
+    }
+    Ok((command, task))
 }
 
 /// Runs a local model on its own thread, so the job stays live in the app and can be cancelled while the model is thinking.
 fn run_local(helper: &Helper, project: &str, task: &str, tick: &mut dyn FnMut(&str, u64) -> bool) -> Res<local::Answer> {
     let (send, receive) = std::sync::mpsc::channel();
-    let (news, stop) = (Arc::new(Mutex::new((String::new(), 0))), Arc::new(std::sync::atomic::AtomicBool::new(false)));
+    let (news, stop) = (Arc::new(Mutex::new((String::new(), 0))), Arc::new(AtomicBool::new(false)));
     let (helper, project, task, shared, halt) = (helper.clone(), project.to_owned(), task.to_owned(), news.clone(), stop.clone());
     std::thread::spawn(move || {
         let step = |doing: &str, tokens: u64| {
             if let Ok(mut news) = shared.lock() {
                 *news = (doing.to_owned(), tokens);
             }
-            !halt.load(std::sync::atomic::Ordering::Relaxed)
+            !halt.load(Ordering::Relaxed)
         };
         let _ = send.send(local::run(&helper.url, &helper.api, &helper.model, helper.edit, project.as_ref(), &task, &step));
     });
@@ -79,7 +70,7 @@ fn run_local(helper: &Helper, project: &str, task: &str, tick: &mut dyn FnMut(&s
         }
         let (doing, tokens) = news.lock().map(|n| n.clone()).unwrap_or_default();
         if !tick(&doing, tokens) {
-            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            stop.store(true, Ordering::Relaxed);
             return Err("it was stopped or ran out of time".into());
         }
     }
@@ -145,9 +136,10 @@ fn run_helper(account: &str, args: &Value, cancelled: &dyn Fn() -> bool) -> (Str
         };
         return finish(&path, job, &answer, failed);
     }
-    let result = helper_command(helper).and_then(|mut command| {
+    let file = path.with_extension("task.txt");
+    let result = helper_command(helper, task, &file).and_then(|(mut command, input)| {
         command.current_dir(&project);
-        run_with_input(command, task, || {
+        run_with_input(command, input, || {
             if now() - num(&job, "beat") > 5.0 {
                 job["beat"] = json!(now());
                 let _ = write_json(&path, &job);
@@ -156,6 +148,7 @@ fn run_helper(account: &str, args: &Value, cancelled: &dyn Fn() -> bool) -> (Str
         })
         .map_err(|e| e.to_string())
     });
+    let _ = std::fs::remove_file(&file);
     let (answer, failed) = match result {
         Ok(done) if done.ok && !done.out.trim().is_empty() => (done.out.trim().to_owned(), false),
         Ok(done) => (format!("{} failed.\n{}\n{}", helper.name, done.out.trim(), clip_end(&done.err, 2000)), true),
@@ -177,7 +170,8 @@ fn tools() -> Value {
         "inputSchema": {"type": "object", "required": ["tasks"], "properties": {"tasks": {"type": "array", "items": {
             "type": "object", "required": ["title", "status"], "properties": {"title": {"type": "string"},
             "status": {"type": "string", "enum": ["pending", "in_progress", "completed"]}}}}}}});
-    let helpers = Config::load().helpers;
+    let mut helpers = Config::load().helpers;
+    helpers.retain(|h| helpers::tool(&h.kind).is_none_or(|t| find_program(t.program).is_ok()));
     if helpers.is_empty() {
         return json!([show]);
     }
@@ -210,6 +204,8 @@ fn tools() -> Value {
 fn serve(account: &str) {
     let out = Arc::new(Mutex::new(std::io::stdout()));
     let cancelled = Arc::new(Mutex::new(HashSet::<String>::new()));
+    let ended = Arc::new(AtomicBool::new(false));
+    let mut working: Vec<std::thread::JoinHandle<()>> = vec![];
     let send = move |mut message: Value| {
         message["jsonrpc"] = json!("2.0");
         if let Ok(mut out) = out.lock() {
@@ -235,18 +231,51 @@ fn serve(account: &str) {
             // The hook records the list against the right chat, so there is nothing to do here.
             "tools/call" if text(&params, "name") == "show_tasks" => send(json!({"id": id, "result": done("Shown.", false)})),
             "tools/call" => {
-                let (send, cancelled, account) = (send.clone(), cancelled.clone(), account.to_owned());
-                std::thread::spawn(move || {
+                let (send, cancelled, ended, account) = (send.clone(), cancelled.clone(), ended.clone(), account.to_owned());
+                working.retain(|w| !w.is_finished());
+                working.push(std::thread::spawn(move || {
                     let key = id.to_string();
-                    let stop = || cancelled.lock().is_ok_and(|c| c.contains(&key));
+                    let stop = || ended.load(Ordering::Relaxed) || cancelled.lock().is_ok_and(|c| c.contains(&key));
                     let (answer, failed) = run_helper(&account, &params["arguments"], &stop);
                     if !stop() {
                         send(json!({"id": id, "result": done(&answer, failed)}));
                     }
-                });
+                    cancelled.lock().map(|mut c| c.remove(&key)).ok();
+                }));
             }
             _ if !id.is_null() => send(json!({"id": id, "error": {"code": -32601, "message": "Not supported"}})),
             _ => {}
+        }
+    }
+    // The chat has closed. Stop its helpers too, or they'd carry on with nobody waiting for them.
+    ended.store(true, Ordering::Relaxed);
+    for w in working {
+        let _ = w.join();
+    }
+}
+
+/// Makes Windows end every helper this starts when this ends, even if this is ended by force.
+#[cfg(windows)]
+fn end_helpers_with_me() {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateJobObjectW(security: *const u8, name: *const u16) -> isize;
+        fn SetInformationJobObject(job: isize, class: i32, info: *const usize, size: u32) -> i32;
+        fn AssignProcessToJobObject(job: isize, process: isize) -> i32;
+        fn GetCurrentProcess() -> isize;
+    }
+    // JOBOBJECT_EXTENDED_LIMIT_INFORMATION is 144 bytes, with its flags 16 bytes in. The rest stays zero.
+    const KILL_ON_CLOSE: usize = 0x2000;
+    let mut info = [0usize; 18];
+    info[2] = KILL_ON_CLOSE;
+    // Safety: the sizes match, and the job is kept open on purpose until this program ends.
+    unsafe {
+        let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+        if job == 0
+            || SetInformationJobObject(job, 9, info.as_ptr(), size_of_val(&info) as u32) == 0
+            || AssignProcessToJobObject(job, GetCurrentProcess()) == 0
+        {
+            log_error("helpers: couldn't set them to end with the chat");
         }
     }
 }
@@ -254,6 +283,10 @@ fn serve(account: &str) {
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let [_, mode, account] = args.as_slice() else { return eprintln!("This is part of Shiftover. Start shiftover instead.") };
+    #[cfg(windows)]
+    if matches!(mode.as_str(), "helpers" | "interactive") {
+        end_helpers_with_me();
+    }
     let result = match mode.as_str() {
         "helpers" => {
             serve(account);

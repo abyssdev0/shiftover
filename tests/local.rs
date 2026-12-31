@@ -149,3 +149,20 @@ fn openai_style_servers_and_models_without_tools_work() {
             .contains("without seeing any files")
     );
 }
+
+#[test]
+fn windows_line_endings_are_kept_and_network_paths_refused() {
+    let app = project();
+    std::fs::write(app.join("win.txt"), "one\r\ntwo\r\nthree").unwrap();
+    let (address, seen) = server(
+        "/api/tags",
+        vec![
+            call("replace_in_file", json!({"path": "win.txt", "old": "one\ntwo", "new": "1\n2"})),
+            call("read_file", json!({"path": "/\\localhost\\nowhere\\a.txt"})),
+            say("ok"),
+        ],
+    );
+    local::run(&format!("http://{address}"), "ollama", "qwen", true, &app, "t", &|_, _| true).unwrap();
+    assert_eq!(std::fs::read_to_string(app.join("win.txt")).unwrap(), "1\r\n2\r\nthree");
+    assert!(seen.lock().unwrap().last().unwrap().to_string().contains("That path isn't allowed."));
+}

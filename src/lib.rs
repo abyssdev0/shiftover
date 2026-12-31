@@ -1,14 +1,17 @@
 //! State, usage, launching and handover logic. No interface code in here.
+pub mod helpers;
 pub mod history;
 pub mod local;
+pub mod pictures;
 
 use serde_json::{Map, Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub type Res<T> = Result<T, String>;
@@ -41,6 +44,11 @@ pub fn data_dir() -> PathBuf {
         let _ = fs::create_dir_all(base.join(sub));
     }
     base
+}
+
+/// Just asking whether a network path exists can send this PC's login to whoever is named in it.
+pub fn on_network(path: &str) -> bool {
+    path.chars().take(2).filter(|c| matches!(c, '/' | '\\')).count() == 2
 }
 
 pub fn log_error(what: &str) {
@@ -189,6 +197,9 @@ pub struct Config {
     pub context_at: f64,
     /// Closes the old chat's window after a handover.
     pub close_old: bool,
+    /// Closes it even if background jobs are still running in it.
+    pub close_busy: bool,
+    pub theme: String,
 }
 
 impl Default for Config {
@@ -210,13 +221,27 @@ impl Default for Config {
             auto_fresh: false,
             context_at: 60.0,
             close_old: false,
+            close_busy: false,
+            theme: "classic".into(),
         }
     }
 }
 
 impl Config {
     pub fn load() -> Self {
-        read_json(&data_dir().join("config.json")).map_or_else(Self::default, |saved| Self::from_saved(&saved))
+        let path = data_dir().join("config.json");
+        for _ in 0..5 {
+            if let Some(saved) = read_json(&path) {
+                return Self::from_saved(&saved);
+            }
+            if !path.exists() {
+                return Self::default();
+            }
+            std::thread::sleep(Duration::from_millis(20)); // it may be in the middle of being replaced
+        }
+        // The next change would overwrite it, so keep what's there.
+        let _ = fs::copy(&path, path.with_file_name("config.bad.json"));
+        Self::default()
     }
 
     pub fn from_saved(saved: &Value) -> Self {
@@ -259,6 +284,8 @@ impl Config {
         config.alerts = saved["alerts"].as_bool().unwrap_or(config.alerts);
         config.alert_at = saved["alert_at"].as_f64().unwrap_or(config.alert_at);
         config.close_old = saved["close_old"].as_bool().unwrap_or(false);
+        config.close_busy = saved["close_busy"].as_bool().unwrap_or(false);
+        config.theme = s(saved, "theme");
         config.context_at = saved["context_at"].as_f64().unwrap_or(config.context_at);
         config.auto_fresh = saved["auto_fresh"].as_bool().unwrap_or(false);
         config
@@ -288,7 +315,7 @@ impl Config {
             &data_dir().join("config.json"),
             &json!({
             "accounts": accounts, "helpers": helpers, "projects": self.projects, "effort": self.effort, "model": self.model, "compact_at": self.compact_at, "ultracode": self.ultracode, "alerts": self.alerts, "alert_at": self.alert_at, "project": self.project, "limit_at": self.limit_at,
-            "auto_fresh": self.auto_fresh, "context_at": self.context_at, "close_old": self.close_old}),
+            "auto_fresh": self.auto_fresh, "context_at": self.context_at, "close_old": self.close_old, "close_busy": self.close_busy, "theme": self.theme}),
         )
     }
 
@@ -392,6 +419,15 @@ fn lock(path: &Path) -> Res<File> {
 /// Tells hooks which window a chat runs in, so the app can close the right one.
 const WINDOW: &str = "SHIFTOVER_WINDOW";
 
+/// Forgets the chat this app was started from, if any. Otherwise that chat's tab would be written into other chats' records,
+/// and new chats would think they're running inside it. Call it first, before any threads.
+pub fn start_clean() {
+    for name in [WINDOW, "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_SESSION_ID", "CLAUDE_PROJECT_DIR"] {
+        // Safety: nothing else is running yet that could read it.
+        unsafe { std::env::remove_var(name) };
+    }
+}
+
 fn record(account: &str, data: &Value, apply: impl FnOnce(&mut Value)) -> Res<()> {
     let id = text(data, "session_id");
     if id.is_empty() || id.len() > 100 || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
@@ -458,6 +494,10 @@ fn is_task_tool(tool: &str) -> bool {
 
 fn apply_task(state: &mut Value, tool: &str, args: &Value, response: &Value, at: f64) {
     if tool == "TodoWrite" || tool == LIST_TOOL {
+        if at < num(state, "tasks_at") {
+            return; // hooks can finish out of order
+        }
+        state["tasks_at"] = json!(at);
         let items = if tool == LIST_TOOL { list(args, "tasks") } else { list(args, "todos") };
         let tasks: Map<String, Value> = items
             .iter()
@@ -518,19 +558,44 @@ fn push_capped(state: &mut Value, key: &str, value: String, keep_first: usize, m
     }
 }
 
+/// Pictures shown beside a chat. The newest is last.
+const PICTURES: usize = 12;
+
+fn pictures_in(event: &str, tool: &str, data: &Value) -> Vec<String> {
+    let folder = Path::new(text(data, "cwd"));
+    let found = match event {
+        "PostToolUse" if !matches!(tool, "Grep" | "Glob") => {
+            pictures::from_tool(&data["tool_input"], &data["tool_response"], folder)
+        }
+        "Stop" => pictures::from_tool(&Value::Null, &data["last_assistant_message"], folder),
+        _ => vec![],
+    };
+    found.into_iter().map(|p| p.to_string_lossy().into_owned()).collect()
+}
+
 pub fn on_hook(account: &str, data: &Value, at: f64) -> Res<()> {
     let (event, tool, args) = (text(data, "hook_event_name"), text(data, "tool_name"), &data["tool_input"]);
+    let pictures = pictures_in(event, tool, data); // looks at the disk, so it's done before taking the lock
     record(account, data, |state| {
         let previous = (text(state, "state").to_owned(), text(state, "doing").to_owned());
         state["seen"] = json!(at.max(num(state, "seen")));
         if text(state, "project").is_empty() {
             state["project"] = data["cwd"].clone();
         }
+        if !pictures.is_empty() {
+            let mut all: Vec<_> = list(state, "pictures").iter().filter_map(Value::as_str).map(str::to_owned).collect();
+            all.retain(|p| !pictures.contains(p));
+            all.extend(pictures);
+            state["pictures"] = json!(all[all.len().saturating_sub(PICTURES)..]);
+        }
         let next: Option<(&str, String)> = match event {
             "UserPromptSubmit" => {
                 let prompt = text(data, "prompt").trim();
                 if !prompt.is_empty() {
                     push_capped(state, "prompts", clip(prompt, 1200), 1, 8);
+                }
+                if !prompt.starts_with("<task-notification") {
+                    state["handed_over"] = Value::Null; // it's in use again
                 }
                 state["limit_hit"] = json!(false);
                 Some(("working", "Thinking".into()))
@@ -559,6 +624,9 @@ pub fn on_hook(account: &str, data: &Value, at: f64) -> Res<()> {
             "StopFailure" => {
                 let hit = [text(data, "error"), text(data, "error_type")].concat().contains("rate_limit");
                 state["limit_hit"] = json!(hit);
+                if data["background_tasks"].is_array() {
+                    state["background"] = background_jobs(&data["background_tasks"]);
+                }
                 Some(("idle", if hit { "Stopped: usage limit reached" } else { "Stopped by an error" }.into()))
             }
             "SessionEnd" => Some(("closed", "Closed".into())),
@@ -611,6 +679,12 @@ pub fn load_jobs(at: f64) -> Vec<Value> {
 
 /// Removes this app's own records once they are 30 days old.
 pub fn tidy() {
+    let log = data_dir().join("errors.log");
+    if let Ok(words) = fs::read(&log)
+        && words.len() > 1_000_000
+    {
+        let _ = fs::write(&log, &words[words.len() - 200_000..]);
+    }
     for sub in ["sessions", "jobs", "handovers"] {
         for entry in fs::read_dir(data_dir().join(sub)).into_iter().flatten().flatten() {
             let age = entry.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
@@ -902,7 +976,8 @@ pub fn find_program(name: &str) -> Res<PathBuf> {
         return Ok(name.into());
     }
     // Windows: npm also installs a file with no ending, which is a Unix script and can't be started.
-    let endings: &[&str] = if cfg!(windows) && !name.contains('.') { &[".exe", ".cmd", ".bat"] } else { &[""] };
+    let complete = [".exe", ".cmd", ".bat", ".com"].iter().any(|e| name.to_ascii_lowercase().ends_with(e));
+    let endings: &[&str] = if cfg!(windows) && !complete { &[".exe", ".cmd", ".bat"] } else { &[""] };
     let paths = std::env::var_os("PATH").unwrap_or_default();
     std::env::split_paths(&paths)
         .flat_map(|dir| endings.iter().map(move |e| dir.join(format!("{name}{e}"))))
@@ -1061,14 +1136,19 @@ pub fn open_console(args: &[String], project: &str, account: Option<&Account>) -
     Ok((window, child))
 }
 
-pub fn stop_tree(child: &mut Child) {
+/// Stops a program and everything it started. Windows doesn't do the second part by itself.
+pub fn stop_all_of(process: u32) {
     if cfg!(windows) {
         let _ = quiet("taskkill")
-            .args(["/F", "/T", "/PID", &child.id().to_string()])
+            .args(["/F", "/T", "/PID", &process.to_string()])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
     }
+}
+
+pub fn stop_tree(child: &mut Child) {
+    stop_all_of(child.id());
     let _ = child.kill();
 }
 
@@ -1083,14 +1163,21 @@ pub fn run_with_input(mut command: Command, input: &str, mut tick: impl FnMut() 
     let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
     let (mut stdin, input) = (child.stdin.take(), input.to_owned());
     std::thread::spawn(move || stdin.take().map(|mut s| s.write_all(input.as_bytes())));
-    fn drain(mut from: impl Read + Send + 'static) -> std::sync::mpsc::Receiver<String> {
+    type Output = (Arc<Mutex<Vec<u8>>>, std::sync::mpsc::Receiver<()>);
+    fn drain(mut from: impl Read + Send + 'static) -> Output {
         let (send, receive) = std::sync::mpsc::channel();
+        let all = Arc::new(Mutex::new(vec![]));
+        let shared = all.clone();
         std::thread::spawn(move || {
-            let mut bytes = vec![];
-            let _ = from.read_to_end(&mut bytes);
-            let _ = send.send(String::from_utf8_lossy(&bytes).into_owned());
+            let mut part = [0; 8192];
+            while let Ok(n @ 1..) = from.read(&mut part) {
+                if let Ok(mut all) = shared.lock() {
+                    all.extend_from_slice(&part[..n]);
+                }
+            }
+            let _ = send.send(());
         });
-        receive
+        (all, receive)
     }
     let (out, err) = (child.stdout.take().map(drain), child.stderr.take().map(drain));
     let mut last = Instant::now();
@@ -1106,9 +1193,12 @@ pub fn run_with_input(mut command: Command, input: &str, mut tick: impl FnMut() 
         }
         std::thread::sleep(Duration::from_millis(30));
     };
-    // A leftover grandchild can hold the pipe open, so don't wait for it forever.
-    let collect = |r: Option<std::sync::mpsc::Receiver<String>>| {
-        r.and_then(|r| r.recv_timeout(Duration::from_secs(5)).ok()).unwrap_or_default()
+    // A leftover grandchild can hold the pipe open, so after a moment take what has been printed so far.
+    let collect = |r: Option<Output>| {
+        r.map_or_else(String::new, |(all, done)| {
+            let _ = done.recv_timeout(Duration::from_secs(5));
+            all.lock().map(|all| String::from_utf8_lossy(&all).into_owned()).unwrap_or_default()
+        })
     };
     Ok(Finished { ok: status.success(), out: collect(out), err: collect(err) })
 }
@@ -1342,19 +1432,21 @@ pub enum Close {
     Keep,
 }
 
-/// Closing ends everything in the window, so it waits for the new chat to start and for background jobs to finish.
-pub fn close_step(closing: &Closing, sessions: &[Value]) -> Close {
+/// Closing ends everything in the window, so it waits for the new chat to start and, unless the user said not to, for
+/// background jobs to finish.
+pub fn close_step(closing: &Closing, sessions: &[Value], even_if_busy: bool) -> Close {
     let (id, window) = (text(&closing.chat, "id"), text(&closing.chat, "window"));
     let Some(old) = sessions.iter().find(|s| text(s, "id") == id) else { return Close::Keep };
-    let last = |s: &Value| s["prompts"].as_array().and_then(|p| p.last()).cloned().unwrap_or_default();
-    let typed_again = last(old) != last(&closing.chat) && !last(old).as_str().unwrap_or("").starts_with("<task-notification");
+    let real = |p: &&Value| !p.as_str().unwrap_or("").starts_with("<task-notification");
+    let last = |s: &Value| list(s, "prompts").iter().rev().find(real).cloned().unwrap_or_default();
+    let typed_again = last(old) != last(&closing.chat);
     let shared = sessions.iter().any(|s| text(s, "id") != id && text(s, "window") == window && text(s, "state") != "closed");
     if window.is_empty() || text(old, "window") != window || text(old, "state") == "closed" || typed_again || shared {
         return Close::Keep;
     }
     let started = sessions.iter().any(|s| text(s, "window") == closing.new_window && !list(s, "prompts").is_empty());
     // No count at all means Claude Code didn't say, so the window is left alone.
-    if started && text(old, "state") == "idle" && nothing_running(old) { Close::Now } else { Close::Wait }
+    if started && text(old, "state") == "idle" && (even_if_busy || nothing_running(old)) { Close::Now } else { Close::Wait }
 }
 
 /// Of these windows, the ones whose chats have ended or are sitting idle. The chat used last is never included.
@@ -1389,8 +1481,16 @@ pub fn settle(session: &Value, handed_over: Option<f64>) -> Res<()> {
         state["settled"] = json!(true);
         if let Some(at) = handed_over {
             state["handed_over"] = json!(at);
+            if num(state, "seen") == 0.0 {
+                state["seen"] = json!(at); // it was never opened from here, so nothing else has set this
+            }
         }
     })
+}
+
+/// Chats that carry on somewhere else now, so they don't need to be offered again.
+pub fn handed_over(sessions: &[Value]) -> HashSet<String> {
+    sessions.iter().filter(|s| num(s, "handed_over") > 0.0).map(|s| text(s, "id").to_owned()).collect()
 }
 
 /// A window closed with its X, or before a restart, never reports it. An idle chat with no window known to be open counts
@@ -1398,7 +1498,10 @@ pub fn settle(session: &Value, handed_over: Option<f64>) -> Res<()> {
 pub fn presume_closed(sessions: &mut [Value], open: &dyn Fn(&str) -> bool, at: f64) {
     for s in sessions {
         let moved = num(s, "handed_over") > 0.0 && num(s, "state_at") <= num(s, "handed_over");
-        if text(s, "state") == "idle" && !open(text(s, "window")) && (moved || at - num(s, "seen") > 3600.0) {
+        let (window, quiet_for) = (text(s, "window"), at - num(s, "seen"));
+        // Tabs end with the app. One that was stopped mid-task never got to say so.
+        let cut_off = !window.is_empty() && matches!(text(s, "state"), "working" | "waiting") && quiet_for > 600.0;
+        if !open(window) && (cut_off || text(s, "state") == "idle" && (moved || quiet_for > 3600.0)) {
             s["state"] = json!("closed");
             s["presumed"] = json!(true);
         }

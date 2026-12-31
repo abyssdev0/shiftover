@@ -7,9 +7,9 @@
 **Hand over your Claude Code work without starting again.**
 
 A small Windows app that shows how much of each limit you've used, moves work into a fresh chat with a short handover
-sheet, and lets Claude pass jobs to ChatGPT, Gemini or models running on your own PC.
+sheet, and lets Claude pass jobs to ChatGPT, Gemini, other AI tools or models running on your own PC.
 
-[Download](../../releases) · [Get started](#get-started) · [Local models](#local-models) · [Report a problem](../../issues)
+[Download](../../releases) · [Get started](#get-started) · [Local models](#local-models) · [Other AI helpers](#other-ai-helpers) · [Report a problem](../../issues)
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/overview-dark.png">
@@ -21,7 +21,7 @@ sheet, and lets Claude pass jobs to ChatGPT, Gemini or models running on your ow
 </div>
 
 > [!NOTE]
-> Shiftover is in beta and unofficial. It isn't made or endorsed by Anthropic, OpenAI or Google.
+> Shiftover is in beta and unofficial. It isn't made or endorsed by Anthropic, OpenAI, Google or any other company named here.
 
 ## What it does
 
@@ -32,12 +32,14 @@ sheet, and lets Claude pass jobs to ChatGPT, Gemini or models running on your ow
 - **Saved projects.** Keep your folders in one place and continue any earlier Claude Code chat in one click.
 - **Several accounts.** Keep work and personal accounts signed in side by side, each with its own name, colour and plan.
 - **Effort and model.** Pick them with buttons instead of typing commands, and turn on Ultracode with any effort level. Each
-  account can have its own settings, picked on the Overview or its own page.
+  account can have its own settings, picked on its own page or on the Overview, where **Change** shows the buttons.
 - **Compact at.** Choose Default, 200k, 400k, 600k or 1M tokens under Model. Default keeps Claude Code’s settings.
   The selection applies when you open or continue a chat. Claude may summarize it before Automatic fresh chat triggers.
 - **Alerts.** A Windows notification and sound when an account is nearly full, and again when it runs out.
 - **Live activity.** See which tasks are done, in progress and up next, and which chat needs you.
-- **Helpers.** Claude can give jobs to ChatGPT (through Codex), Gemini, local models or any command-line program you add.
+- **Pictures.** See the pictures a chat made or looked at beside its terminal.
+- **Helpers.** Claude can give jobs to ChatGPT (through Codex), Gemini, [other AI tools](#other-ai-helpers), local models or any
+  command-line program you add.
 
 <img src="docs/images/account.png" width="700" alt="One account's page with large usage numbers and its live task list">
 
@@ -67,12 +69,22 @@ your limit. Chats that only exist in the cloud don't appear.
 ### In-app terminals
 
 Select an account or helper, choose a project and press **Open terminal**. Use **+ New** for another tab.
-Click the terminal for keyboard controls, or type into the reply box and press Enter. Use the wheel to scroll
-and **Copy** to copy the visible output. **Details** opens the existing usage and configuration page.
+Click the terminal and type straight into it. Use the wheel to scroll. **Details** opens the existing usage and configuration
+page.
+
+- **Copy:** drag to select, then press Ctrl+C. With nothing selected, Ctrl+C interrupts as usual.
+- **Paste:** press Ctrl+V, or right-click and choose **Paste**. This works with text copied from any other window. It works with a
+  copied picture too, if the tool in the tab can read one.
+- **Files:** drop them onto the terminal.
+
+Pictures a chat made or looked at show beside the terminal, newest first. Press one for a large view with **Previous**,
+**Next**, **Open** and **Show in folder**. In a narrow window, press **Pictures** to see them. Shiftover never opens pictures on
+network paths.
 
 New chats, continued chats and handovers open inside Shiftover. External sessions stay in their original windows.
-Each session has its own ×. Closing a live tab asks first. Finished tabs keep their output until dismissed. Quitting Shiftover closes its live terminals. Codex and Gemini require their respective
-CLIs. Local and custom helpers accept independent tasks, one per line.
+Each session has its own ×. Closing a live tab asks first, and also ends everything
+the tab started. Finished tabs keep their output until dismissed. Quitting Shiftover closes its live terminals.
+[Other AI helpers](#other-ai-helpers) need their own command-line tools. Local and custom helpers accept independent tasks, one per line.
 
 ### Handing over
 
@@ -84,8 +96,14 @@ handover when an account reaches 90% of a limit, which you can change in Setting
 click.
 
 To end the old chat as well, turn on **Close the old window after a handover** in Settings. It waits until the new chat has
-started and nothing is running in the old one, and it only closes windows opened since Shiftover started. The old chat stays
-saved under **Projects**.
+started and nothing is running in the old one, and it only closes windows opened since Shiftover started. The old tab is then
+removed. While it waits, the old tab's page names the jobs it's waiting for and has a **Close old tab** button.
+
+To close it without waiting for those jobs, also turn on **Even if background jobs are still running**. It's off by default
+because it stops them.
+
+A chat you've handed over no longer appears in the Continue lists. It stays saved on its project's page, labelled and last in
+the list.
 
 **Close unused** on the Overview closes every window whose chat has ended or is idle, except the chat you used last.
 
@@ -116,16 +134,28 @@ Go to **Settings > Connect local models**, type the address of the PC that runs 
 Then ask Claude something like *"Get Ollama to summarise this project."* Local models can list, read and search the project. With
 **Can edit files** on, they can also change it, but they can't run commands or leave the project folder.
 
-## ChatGPT and Gemini
+## Other AI helpers
 
-Install the tool you want, restart Shiftover, then open the helper's page and press **Open** to sign in:
+Go to **Settings > Add another helper AI** and pick one. If its tool is missing, the helper's page shows the install command.
+Run it in PowerShell, restart Shiftover, then open the helper's page and press **Open** to sign in.
 
-```
-npm install -g @openai/codex
-npm install -g @google/gemini-cli
-```
+| Helper | Work is sent to | Install command |
+| --- | --- | --- |
+| ChatGPT (`codex`) | OpenAI | `npm install -g @openai/codex` |
+| Gemini (`gemini`) | Google | `npm install -g @google/gemini-cli` |
+| Grok (`grok`) | xAI | `irm https://x.ai/cli/install.ps1 \| iex` |
+| Copilot (`copilot`) | GitHub | `npm install -g @github/copilot` |
+| Qwen (`qwen`) | The provider you sign in to | `npm install -g @qwen-code/qwen-code` |
+| Mistral (`vibe`) | Mistral | `uv tool install --python 3.14 mistral-vibe` |
+| OpenCode (`opencode`) | The provider you picked in it | `npm install -g opencode-ai` |
 
-They're read-only unless you turn on **Can edit files**. Whatever they work on is sent to OpenAI or Google.
+The `npm` commands need [Node.js](https://nodejs.org), and the `uv` one needs [uv](https://docs.astral.sh/uv/).
+
+> [!NOTE]
+> Apart from ChatGPT and Gemini, these are new and haven't been tested on real tasks yet. If one doesn't work,
+> [report it](../../issues).
+
+Shiftover starts them read-only unless you turn on **Can edit files**. Whatever they work on is sent to the company in the table.
 
 ## Privacy
 
