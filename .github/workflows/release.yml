@@ -20,6 +20,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
         run: |
-          $extra = if ($env:TAG.Contains("-")) { @("--prerelease") } else { @() }
+          $extra = @()
+          if ($env:TAG.Contains("-")) { $extra += "--prerelease" }
           gh release create $env:TAG dist/Shiftover-windows.zip dist/SHA256SUMS.txt --draft --generate-notes --title "Shiftover $env:TAG" @extra
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
