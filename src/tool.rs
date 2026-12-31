@@ -335,8 +335,17 @@ fn end_helpers_with_me() {
     }
 }
 
-fn main() {
+pub fn run() {
     let args: Vec<String> = std::env::args().collect();
+    if args.len() == 2 && args[1] == "--licenses" {
+        println!(
+            "{}\n{}\n{}",
+            include_str!("../LICENSE"),
+            include_str!("../assets/Inter-LICENSE.txt"),
+            include_str!("../THIRD-PARTY-LICENSES.txt")
+        );
+        return;
+    }
     let [_, mode, account] = args.as_slice() else { return eprintln!("This is part of Shiftover. Start shiftover instead.") };
     #[cfg(windows)]
     if matches!(mode.as_str(), "helpers" | "interactive") {
@@ -348,6 +357,16 @@ fn main() {
             Ok(())
         }
         "interactive" => {
+            #[cfg(windows)]
+            if std::env::var_os("SHIFTOVER_APP").is_some() {
+                unsafe extern "system" {
+                    fn AttachConsole(pid: u32) -> i32;
+                }
+                // SAFETY: ATTACH_PARENT_PROCESS selects the tab's console host.
+                unsafe {
+                    AttachConsole(u32::MAX);
+                }
+            }
             println!("Send one task at a time. Type /exit to close.");
             let mut line = String::new();
             loop {

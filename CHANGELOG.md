@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.0.0-beta.2
+
+- Download and run a single Windows executable. Hooks, helper chats and licence notices are built in.
+- Keep the file in place while chats are running. Close them before replacing it.
+
 ## 1.0.0-beta.1
 
 First public version.

@@ -49,10 +49,10 @@ sheet, and lets Claude pass jobs to ChatGPT, Gemini, other AI tools or models ru
 
 You need Windows and [Claude Code](https://code.claude.com/docs) already installed.
 
-1. Download `Shiftover-windows.zip` from [Releases](../../releases) and unzip it to a folder with no spaces in its path, such
-   as `C:\Shiftover`. Keep both `.exe` files together.
-2. Open `shiftover.exe`. The app isn't signed, so Windows may show "unknown publisher". You can check the download against
-   `SHA256SUMS.txt` with `Get-FileHash Shiftover-windows.zip`, or [build it yourself](#build-it-yourself).
+1. Download `Shiftover.exe` from [Releases](../../releases) and put it in a folder with no spaces in its path, such
+   as `C:\Shiftover`. Keep it there while chats are open. The app runs its hooks and helpers from that same file.
+2. Open `Shiftover.exe`. The app isn't signed, so Windows may show "unknown publisher". You can check the download against
+   `SHA256SUMS.txt` with `Get-FileHash Shiftover.exe`, or [build it yourself](#build-it-yourself).
 3. Choose a project, then press **Fresh chat** on an account. The first one uses your existing Claude Code login.
 4. Work as normal. Usage appears within a minute or so of signing in.
 
@@ -199,9 +199,11 @@ To remove Shiftover, delete its folder and `%LOCALAPPDATA%\Shiftover`. Its notif
 
 ## Build it yourself
 
-Install [Rust](https://rustup.rs) and Microsoft's C++ Build Tools, then run `cargo build --release --bins`. The two programs
-appear in `target\release`. [CONTRIBUTING.md](CONTRIBUTING.md) explains how the code is laid out.
+Install [Rust](https://rustup.rs) and Microsoft's C++ Build Tools, then run `cargo build --release --locked`.
+The standalone app is `target\release\shiftover.exe`. [CONTRIBUTING.md](CONTRIBUTING.md) explains how the code is laid out.
 
 ## Licence
+
+To read the embedded licence notices in PowerShell, run `.\Shiftover.exe --licenses | Out-Host`.
 
 [MIT](LICENSE). The libraries and fonts it includes are listed in [THIRD-PARTY-LICENSES.txt](THIRD-PARTY-LICENSES.txt).

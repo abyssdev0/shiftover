@@ -12,10 +12,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: cargo test --locked
-      - run: cargo build --release --locked --bins
+      - run: cargo build --release --locked
       - run: ./packaging/package.ps1
         shell: pwsh
       - uses: actions/upload-artifact@v4
         with:
           name: Shiftover-windows
-          path: dist/Shiftover-windows.zip
+          path: |
+            dist/Shiftover.exe
+            dist/SHA256SUMS.txt

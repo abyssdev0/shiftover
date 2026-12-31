@@ -731,34 +731,6 @@ fn chats_without_saved_pictures_use_their_log() {
     std::fs::remove_dir_all(folder).unwrap();
 }
 
-#[cfg(windows)]
-#[test]
-fn the_tool_is_replaced_while_an_old_one_runs() {
-    setup();
-    let folder = std::env::temp_dir().join(format!("shiftover-tool-{}", unique()));
-    std::fs::create_dir_all(&folder).unwrap();
-    let (tool, update) = (folder.join("shiftover-tool.exe"), folder.join("update"));
-    install_tool(env!("CARGO_BIN_EXE_shiftover-tool").as_ref(), &tool).unwrap();
-    let mut running = quiet(&tool)
-        .args(["helpers", "x"])
-        .env("SHIFTOVER_HOME", data_dir())
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::null())
-        .spawn()
-        .unwrap();
-    std::fs::write(&update, "newer").unwrap();
-    install_tool(&update, &tool).unwrap();
-    assert_eq!(std::fs::read(&tool).unwrap(), b"newer");
-    assert!(running.try_wait().unwrap().is_none(), "the chat using the old one isn't disturbed");
-    drop(running.stdin.take());
-    running.wait().unwrap();
-    std::fs::write(&update, "newest").unwrap();
-    install_tool(&update, &tool).unwrap();
-    assert_eq!(std::fs::read(&tool).unwrap(), b"newest");
-    assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 2, "old copies are cleared away");
-    std::fs::remove_dir_all(folder).unwrap();
-}
-
 #[test]
 fn a_program_reports_how_much_it_printed() {
     let mut command = quiet(if cfg!(windows) { "cmd" } else { "sh" });
@@ -814,7 +786,7 @@ fn garbled_bytes_do_not_end_a_log_or_the_helper_server() {
     let mut chat = json!({"transcript": log});
     history::add_words(&mut chat);
     assert_eq!(chat["prompts"], json!(["first", "last"]));
-    let mut server = Command::new(env!("CARGO_BIN_EXE_shiftover-tool"))
+    let mut server = Command::new(env!("CARGO_BIN_EXE_shiftover"))
         .args(["helpers", "one"])
         .env("SHIFTOVER_HOME", std::env::temp_dir().join(format!("shiftover-{}", unique())))
         .stdin(Stdio::piped())

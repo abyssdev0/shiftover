@@ -44,8 +44,16 @@ fn size(rows: u16, cols: u16) -> PtySize {
 }
 
 fn command(args: &[String], project: &str, account: Option<&Account>, window: &str) -> CommandBuilder {
-    let mut cmd = CommandBuilder::new(&args[0]);
-    cmd.args(&args[1..]);
+    let mut cmd = match args {
+        [exe, mode, helper] if mode == "interactive" && std::env::current_exe().is_ok_and(|p| p == PathBuf::from(exe)) => {
+            interactive_command(exe, helper)
+        }
+        _ => {
+            let mut cmd = CommandBuilder::new(&args[0]);
+            cmd.args(&args[1..]);
+            cmd
+        }
+    };
     cmd.cwd(project);
     cmd.env("TERM", "xterm-256color");
     cmd.env("COLORTERM", "truecolor");

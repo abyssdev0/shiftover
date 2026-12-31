@@ -5,6 +5,7 @@ mod gallery;
 mod notify;
 mod terminal;
 mod themes;
+mod tool;
 mod workspace;
 
 use eframe::egui::{
@@ -354,10 +355,6 @@ impl App {
         let config = Config::load();
         use_theme(ctx, &config.theme);
         tidy();
-        // Chats that are already open use this copy, so an update reaches them now.
-        if let Err(error) = tool_path() {
-            log_error(&error);
-        }
         let shared = Arc::new(Mutex::new(None));
         let (writer, waker) = (shared.clone(), ctx.clone());
         std::thread::spawn(move || {
@@ -637,13 +634,9 @@ impl App {
     fn open_helper(&mut self, helper: &Helper, project: &str) {
         let mut env = None;
         let args = match helper.kind.as_str() {
-            "local" | "custom" => std::env::current_exe().map_err(|e| e.to_string()).map(|p| {
-                vec![
-                    p.with_file_name("shiftover-tool.exe").to_string_lossy().into_owned(),
-                    "interactive".into(),
-                    helper.id.clone(),
-                ]
-            }),
+            "local" | "custom" => std::env::current_exe()
+                .map_err(|e| e.to_string())
+                .map(|p| vec![p.to_string_lossy().into_owned(), "interactive".into(), helper.id.clone()]),
             kind => {
                 helpers::tool(kind).ok_or_else(|| format!("{} isn't a helper this version knows.", helper.name)).and_then(|t| {
                     let program = find_program(t.program)
@@ -2271,6 +2264,10 @@ impl eframe::App for App {
 }
 
 fn main() -> eframe::Result {
+    if std::env::args_os().nth(1).is_some() {
+        tool::run();
+        return Ok(());
+    }
     start_clean();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()

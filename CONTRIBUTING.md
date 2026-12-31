@@ -11,7 +11,7 @@ cargo run --bin shiftover
 cargo test
 ```
 
-Build both programs before pressing Open in a development copy: `cargo build --bins`.
+Build the standalone app with `cargo build --locked`. The same binary runs the UI, hooks and helpers.
 
 ## Where things are
 
@@ -29,7 +29,7 @@ Build both programs before pressing Open in a development copy: `cargo build --b
 | `src/pictures.rs` | Finds the pictures a chat made or looked at |
 | `src/helpers.rs` | The AI tools Shiftover knows, with their install commands and arguments |
 | `src/local.rs` | The agent that runs local models, and its file safety rules |
-| `src/bin/shiftover-tool.rs` | What Claude Code runs in the background: status line, hooks and the `ask_helper` tool |
+| `src/tool.rs` | What Claude Code runs in the background: status line, hooks and the `ask_helper` tool |
 
 ## Ground rules
 

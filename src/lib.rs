@@ -1176,52 +1176,37 @@ pub fn quiet(program: impl AsRef<std::ffi::OsStr>) -> Command {
     command
 }
 
-/// Copies the tool to `to`, unless the same one is there. Windows won't overwrite a program that's running but does let it be
-/// renamed, so chats using the old one carry on undisturbed.
-pub fn install_tool(from: &Path, to: &Path) -> io::Result<()> {
-    static BUSY: Mutex<()> = Mutex::new(());
-    let _one_at_a_time = BUSY.lock();
-    let new = fs::read(from)?;
-    if fs::read(to).is_ok_and(|old| old == new) {
-        return Ok(());
+/// A Windows GUI process doesn't own a pseudoconsole. Start a console host in the tab,
+/// passing both variable values as data, never interpolated into the script.
+pub fn interactive_command(exe: &str, helper: &str) -> portable_pty::CommandBuilder {
+    #[cfg(windows)]
+    {
+        let system = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+        let host = PathBuf::from(system).join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+        let mut cmd = portable_pty::CommandBuilder::new(host);
+        cmd.args([
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "& $env:SHIFTOVER_APP interactive $env:SHIFTOVER_HELPER; exit $LASTEXITCODE",
+        ]);
+        cmd.env("SHIFTOVER_APP", exe);
+        cmd.env("SHIFTOVER_HELPER", helper);
+        cmd
     }
-    const OLD: &str = "shiftover-tool-old-";
-    let folder = to.parent().unwrap_or(Path::new(""));
-    for entry in fs::read_dir(folder)?.flatten().filter(|e| e.file_name().to_string_lossy().starts_with(OLD)) {
-        let _ = fs::remove_file(entry.path()); // stays if it's still running
+    #[cfg(not(windows))]
+    {
+        let mut cmd = portable_pty::CommandBuilder::new(exe);
+        cmd.args(["interactive", helper]);
+        cmd
     }
-    let id = unique();
-    let (fresh, old) = (folder.join(format!("shiftover-tool-new-{id}")), folder.join(format!("{OLD}{id}")));
-    fs::copy(from, &fresh)?;
-    let had_one = to.exists();
-    let swapped = if had_one { fs::rename(to, &old) } else { Ok(()) }.and_then(|()| {
-        fs::rename(&fresh, to).inspect_err(|_| {
-            if had_one {
-                let _ = fs::rename(&old, to);
-            }
-        })
-    });
-    let _ = fs::remove_file(if swapped.is_ok() { &old } else { &fresh });
-    swapped
 }
 
-/// Where chats find the tool. It's the same place for every version, so chats that are already open get updates too.
+/// Claude runs this same executable with a mode and account instead of opening the window.
 pub fn tool_path() -> Res<String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let tool = exe.with_file_name(format!("shiftover-tool{}", std::env::consts::EXE_SUFFIX));
-    if !tool.is_file() {
-        return Err(format!("{} is missing. Unzip the whole Shiftover folder again.", tool.display()));
-    }
-    let shown = |p: &Path| p.to_string_lossy().replace('\\', "/");
-    let shared = data_dir().join(format!("shiftover-tool{}", std::env::consts::EXE_SUFFIX));
-    // The status line can't run a path with spaces, which a Windows user name can have.
-    if !shown(&shared).contains(' ') {
-        match install_tool(&tool, &shared) {
-            Ok(()) => return Ok(shown(&shared)),
-            Err(error) => log_error(&format!("couldn't update the shared tool: {error}")),
-        }
-    }
-    let shown = shown(&tool);
+    let shown = exe.to_string_lossy().replace('\\', "/");
     if shown.contains(' ') {
         return Err("Move the Shiftover folder somewhere without spaces in its path, such as C:\\Shiftover.".into());
     }

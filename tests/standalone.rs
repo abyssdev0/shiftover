@@ -1,0 +1,77 @@
+use portable_pty::{PtySize, native_pty_system};
+use std::io::{Read, Write};
+use std::process::{Command, Stdio};
+use std::time::Duration;
+
+const APP: &str = env!("CARGO_BIN_EXE_shiftover");
+
+#[test]
+fn standalone_status_and_hook() {
+    let home = std::env::temp_dir().join(shiftover::unique());
+    let run = |mode: &str, data: &[u8]| {
+        let mut child = Command::new(APP)
+            .args([mode, "one"])
+            .env("SHIFTOVER_HOME", &home)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(data).unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success());
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let line = run("statusline", br#"{"session_id":"demo","context_window":{"used_percentage":32}}"#);
+    assert!(line.contains("Account 1 | chat length 32%"));
+    run("hook", br#"{"session_id":"demo","hook_event_name":"Stop","last_assistant_message":"done"}"#);
+    let state = shiftover::read_json(&home.join("sessions/demo.json")).unwrap();
+    assert_eq!(state["state"], "idle");
+    assert_eq!(state["context"], 32.0);
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn standalone_helper_in_terminal() {
+    let pair = native_pty_system().openpty(PtySize::default()).unwrap();
+    let mut reader = pair.master.try_clone_reader().unwrap();
+    let mut writer = pair.master.take_writer().unwrap();
+    let mut cmd = shiftover::interactive_command(APP, "demo");
+    cmd.env("SHIFTOVER_HOME", std::env::temp_dir().join(shiftover::unique()));
+    let mut child = pair.slave.spawn_command(cmd).unwrap();
+    drop(pair.slave);
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut data = [0; 1024];
+        let mut out = Vec::new();
+        while let Ok(n) = reader.read(&mut data) {
+            if n == 0 {
+                break;
+            }
+            out.extend_from_slice(&data[..n]);
+            // Answer the ConPTY cursor query just like the tab does.
+            if out.ends_with(b"\x1b[6n") {
+                writer.write_all(b"\x1b[1;1R").unwrap();
+            }
+            if String::from_utf8_lossy(&out).contains("Send one task") {
+                writer.write_all(b"/exit\r").unwrap();
+                let _ = tx.send(writer);
+                break;
+            }
+        }
+    });
+    let _input = rx.recv_timeout(Duration::from_secs(12)).unwrap_or_else(|_| {
+        let _ = child.kill();
+        panic!("No interactive prompt from the packaged GUI binary");
+    });
+
+    for _ in 0..100 {
+        if let Some(exit) = child.try_wait().unwrap() {
+            assert!(exit.success());
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let _ = child.kill();
+    panic!("Helper did not close");
+}
