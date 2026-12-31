@@ -1,0 +1,288 @@
+//! Run by Claude Code, not by you: the status line, hooks, and the helper-AI tool server.
+use serde_json::{Value, json};
+use shiftover::*;
+use std::collections::HashSet;
+use std::io::{BufRead, Read, Write};
+use std::process::Command;
+use std::sync::{Arc, Mutex};
+
+const HELPER_TIMEOUT: f64 = 15.0 * 60.0;
+
+fn read_stdin() -> Value {
+    let mut bytes = vec![];
+    let _ = std::io::stdin().read_to_end(&mut bytes);
+    serde_json::from_slice(&bytes).unwrap_or_default()
+}
+
+fn statusline(account: &str) -> Res<()> {
+    let data = read_stdin();
+    let config = Config::load();
+    let mut bits = vec![config.accounts.iter().find(|a| a.id == account).map_or(account, |a| &a.name).to_owned()];
+    let readings = [
+        (&data["rate_limits"]["five_hour"], "5h"),
+        (&data["rate_limits"]["seven_day"], "week"),
+        (&data["context_window"], "chat length"),
+    ];
+    bits.extend(readings.iter().filter_map(|(v, label)| Some(format!("{label} {:.0}%", v["used_percentage"].as_f64()?))));
+    println!("{}", bits.join(" | "));
+    on_statusline(account, &data, now())
+}
+
+/// The task always goes in through stdin, never on the command line, so nothing in it can run as a command.
+fn helper_command(helper: &Helper) -> Res<Command> {
+    let (program, args): (&str, Vec<&str>) = match helper.kind.as_str() {
+        "codex" => (
+            "codex",
+            vec![
+                "exec",
+                "--sandbox",
+                if helper.edit { "workspace-write" } else { "read-only" },
+                "--skip-git-repo-check",
+                "--color",
+                "never",
+                "-",
+            ],
+        ),
+        "gemini" => (
+            "gemini",
+            vec!["--approval-mode", if helper.edit { "auto_edit" } else { "plan" }, "-p", "Do the task given on stdin."],
+        ),
+        _ => (
+            helper.command.first().ok_or("This helper has no command.")?,
+            helper.command[1..].iter().map(String::as_str).collect(),
+        ),
+    };
+    let mut command = quiet(find_program(program)?);
+    command.args(args);
+    Ok(command)
+}
+
+/// Runs a local model on its own thread, so the job stays live in the app and can be cancelled while the model is thinking.
+fn run_local(helper: &Helper, project: &str, task: &str, tick: &mut dyn FnMut(&str, u64) -> bool) -> Res<local::Answer> {
+    let (send, receive) = std::sync::mpsc::channel();
+    let (news, stop) = (Arc::new(Mutex::new((String::new(), 0))), Arc::new(std::sync::atomic::AtomicBool::new(false)));
+    let (helper, project, task, shared, halt) = (helper.clone(), project.to_owned(), task.to_owned(), news.clone(), stop.clone());
+    std::thread::spawn(move || {
+        let step = |doing: &str, tokens: u64| {
+            if let Ok(mut news) = shared.lock() {
+                *news = (doing.to_owned(), tokens);
+            }
+            !halt.load(std::sync::atomic::Ordering::Relaxed)
+        };
+        let _ = send.send(local::run(&helper.url, &helper.api, &helper.model, helper.edit, project.as_ref(), &task, &step));
+    });
+    loop {
+        match receive.recv_timeout(std::time::Duration::from_millis(500)) {
+            Ok(answer) => return answer,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Err("the local agent stopped unexpectedly".into()),
+            Err(_) => {}
+        }
+        let (doing, tokens) = news.lock().map(|n| n.clone()).unwrap_or_default();
+        if !tick(&doing, tokens) {
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            return Err("it was stopped or ran out of time".into());
+        }
+    }
+}
+
+fn run_helper(account: &str, args: &Value, cancelled: &dyn Fn() -> bool) -> (String, bool) {
+    let config = Config::load();
+    let helper = config.helpers.iter().find(|h| h.id == text(args, "helper"));
+    let (Some(helper), task) = (helper, text(args, "task")) else { return ("Unknown helper.".into(), true) };
+    if task.trim().is_empty() {
+        return ("The task is empty.".into(), true);
+    }
+    if helper.kind == "local" && text(args, "model") == "list" {
+        return match local::models(&helper.url, &helper.api) {
+            Ok(have) => (format!("Models on {}: {}", helper.name, have.join(", ")), false),
+            Err(error) => (format!("{} is offline: {error}", helper.name), true),
+        };
+    }
+    let project = std::env::var("CLAUDE_PROJECT_DIR")
+        .ok()
+        .or_else(|| Some(std::env::current_dir().ok()?.to_string_lossy().into_owned()))
+        .unwrap_or_default();
+    let (id, started) = (unique(), now());
+    let path = data_dir().join("jobs").join(format!("{id}.json"));
+    let mut job = json!({"id": id, "helper": helper.id, "title": clip(text(args, "title"), 120), "account": account,
+                         "project": project, "status": "running", "started": started, "beat": started});
+    let _ = write_json(&path, &job);
+    if helper.kind == "local" {
+        let have = match local::models(&helper.url, &helper.api) {
+            Ok(have) => have,
+            Err(error) => return finish(&path, job, &format!("{} is offline: {error}", helper.name), true),
+        };
+        let wanted = [text(args, "model"), &helper.model, have.first().map_or("", String::as_str)]
+            .into_iter()
+            .find(|m| !m.is_empty())
+            .unwrap_or("");
+        if !have.iter().any(|m| m == wanted) {
+            return finish(
+                &path,
+                job,
+                &format!("{} doesn't have a model called \"{wanted}\". It has: {}", helper.name, have.join(", ")),
+                true,
+            );
+        }
+        let mut helper = helper.clone();
+        helper.model = wanted.to_owned();
+        (job["model"], job["beat"]) = (json!(wanted), json!(now()));
+        let _ = write_json(&path, &job);
+        let helper = &helper;
+        let result = run_local(helper, &project, task, &mut |doing, tokens| {
+            if now() - num(&job, "beat") > 5.0 || text(&job, "doing") != doing {
+                (job["beat"], job["doing"], job["tokens"]) = (json!(now()), json!(doing), json!(tokens));
+                let _ = write_json(&path, &job);
+            }
+            !cancelled() && now() - started < HELPER_TIMEOUT
+        });
+        let (answer, failed) = match result {
+            Ok(answer) => {
+                job["tokens"] = json!(answer.tokens);
+                (answer.text, false)
+            }
+            Err(error) => (format!("{} failed: {error}", helper.name), true),
+        };
+        return finish(&path, job, &answer, failed);
+    }
+    let result = helper_command(helper).and_then(|mut command| {
+        command.current_dir(&project);
+        run_with_input(command, task, || {
+            if now() - num(&job, "beat") > 5.0 {
+                job["beat"] = json!(now());
+                let _ = write_json(&path, &job);
+            }
+            !cancelled() && now() - started < HELPER_TIMEOUT
+        })
+        .map_err(|e| e.to_string())
+    });
+    let (answer, failed) = match result {
+        Ok(done) if done.ok && !done.out.trim().is_empty() => (done.out.trim().to_owned(), false),
+        Ok(done) => (format!("{} failed.\n{}\n{}", helper.name, done.out.trim(), clip_end(&done.err, 2000)), true),
+        Err(error) => (format!("{} couldn't start: {error}", helper.name), true),
+    };
+    finish(&path, job, &answer, failed)
+}
+
+fn finish(path: &std::path::Path, mut job: Value, answer: &str, failed: bool) -> (String, bool) {
+    job["status"] = json!(if failed { "failed" } else { "done" });
+    job["ended"] = json!(now());
+    let _ = write_json(path, &job);
+    (clip(answer, 60_000), failed)
+}
+
+fn tools() -> Value {
+    let show = json!({"name": "show_tasks",
+        "description": "Show the user your current task list. Send the whole list each time. Only use it if you have no built-in task or todo tool.",
+        "inputSchema": {"type": "object", "required": ["tasks"], "properties": {"tasks": {"type": "array", "items": {
+            "type": "object", "required": ["title", "status"], "properties": {"title": {"type": "string"},
+            "status": {"type": "string", "enum": ["pending", "in_progress", "completed"]}}}}}}});
+    let helpers = Config::load().helpers;
+    if helpers.is_empty() {
+        return json!([show]);
+    }
+    let about: Vec<_> = helpers
+        .iter()
+        .map(|h| {
+            let access = if h.kind == "custom" {
+                "custom program"
+            } else if h.edit {
+                "can edit files"
+            } else {
+                "read-only"
+            };
+            let kind = if h.kind == "local" { "free local models, best for small, clear tasks, " } else { "" };
+            format!("{} = {} ({kind}{access})", h.id, h.name)
+        })
+        .collect();
+    let ids: Vec<_> = helpers.iter().map(|h| &h.id).collect();
+    json!([show, {"name": "ask_helper",
+        "description": format!("Give a self-contained task to another AI working in this project folder. {}. It can't see this chat, \
+                                so include everything it needs. Check its answer before using it.", about.join("; ")),
+        "inputSchema": {"type": "object", "required": ["helper", "title", "task"], "properties": {
+            "helper": {"type": "string", "enum": ids},
+            "title": {"type": "string", "description": "A few words shown in the user's activity list"},
+            "model": {"type": "string", "description": "Local helpers only. Leave out for the user's default, or send \"list\" to see the models available now."},
+            "task": {"type": "string"}}}}])
+}
+
+/// A small MCP server: JSON-RPC, one message per line.
+fn serve(account: &str) {
+    let out = Arc::new(Mutex::new(std::io::stdout()));
+    let cancelled = Arc::new(Mutex::new(HashSet::<String>::new()));
+    let send = move |mut message: Value| {
+        message["jsonrpc"] = json!("2.0");
+        if let Ok(mut out) = out.lock() {
+            let _ = writeln!(out, "{message}").and_then(|()| out.flush());
+        }
+    };
+    for line in std::io::stdin().lock().lines().map_while(Result::ok) {
+        let Ok(message) = serde_json::from_str::<Value>(&line) else { continue };
+        let (id, params) = (message["id"].clone(), message["params"].clone());
+        let done = |answer: &str, failed: bool| json!({"content": [{"type": "text", "text": answer}], "isError": failed});
+        match text(&message, "method") {
+            "initialize" => send(json!({"id": id, "result": {
+                "protocolVersion": params["protocolVersion"].as_str().unwrap_or("2025-06-18"), "capabilities": {"tools": {}},
+                "serverInfo": {"name": "shiftover", "version": env!("CARGO_PKG_VERSION")},
+                "instructions": "Use ask_helper when the user wants another AI involved, or for an independent review. The user watches \
+                                 your task list live: for work with several steps, keep one, using show_tasks if you have no built-in \
+                                 task tool. Update it as steps start and finish."}})),
+            "ping" => send(json!({"id": id, "result": {}})),
+            "tools/list" => send(json!({"id": id, "result": {"tools": tools()}})),
+            "notifications/cancelled" => {
+                cancelled.lock().map(|mut c| c.insert(params["requestId"].to_string())).ok();
+            }
+            // The hook records the list against the right chat, so there is nothing to do here.
+            "tools/call" if text(&params, "name") == "show_tasks" => send(json!({"id": id, "result": done("Shown.", false)})),
+            "tools/call" => {
+                let (send, cancelled, account) = (send.clone(), cancelled.clone(), account.to_owned());
+                std::thread::spawn(move || {
+                    let key = id.to_string();
+                    let stop = || cancelled.lock().is_ok_and(|c| c.contains(&key));
+                    let (answer, failed) = run_helper(&account, &params["arguments"], &stop);
+                    if !stop() {
+                        send(json!({"id": id, "result": done(&answer, failed)}));
+                    }
+                });
+            }
+            _ if !id.is_null() => send(json!({"id": id, "error": {"code": -32601, "message": "Not supported"}})),
+            _ => {}
+        }
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let [_, mode, account] = args.as_slice() else { return eprintln!("This is part of Shiftover. Start shiftover instead.") };
+    let result = match mode.as_str() {
+        "helpers" => {
+            serve(account);
+            Ok(())
+        }
+        "interactive" => {
+            println!("Send one task at a time. Type /exit to close.");
+            let mut line = String::new();
+            loop {
+                print!("\n> ");
+                let _ = std::io::stdout().flush();
+                line.clear();
+                if !matches!(std::io::stdin().read_line(&mut line),Ok(n) if n>0) || line.trim() == "/exit" {
+                    break;
+                }
+                if line.trim().is_empty() {
+                    continue;
+                }
+                let task = line.trim();
+                let (answer, _) = run_helper("terminal", &json!({"helper":account,"task":task,"title":clip(task,80)}), &|| false);
+                println!("{}", answer.replace('\x1b', ""));
+            }
+            Ok(())
+        }
+        "statusline" => statusline(account),
+        "hook" => on_hook(account, &read_stdin(), now()),
+        _ => Err(format!("unknown mode {mode}")),
+    };
+    if let Err(error) = result {
+        log_error(&format!("{mode}: {error}"));
+    } // tracking must never interrupt Claude's own work
+}

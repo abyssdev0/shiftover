@@ -1,0 +1,294 @@
+//! Account and helper workspaces. The terminal stays alive when another page is selected.
+use super::*;
+
+fn folder(path: &str) -> &str {
+    path.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next().unwrap_or(path)
+}
+
+impl App {
+    pub(super) fn launch(&mut self, args: &[String], project: &str, owner: &str, account: Option<&Account>) -> Res<String> {
+        let (id, mut term) = terminal::Terminal::spawn(self.ctx.clone(), owner, args, project, account)?;
+        self.view = if account.is_some() { View::Account(owner.into()) } else { View::Helper(owner.into()) };
+        self.details = false;
+        self.selected.insert((account.is_none(), owner.into()), id.clone());
+        term.number = self
+            .windows
+            .values()
+            .filter(|t| t.owner == owner && t.helper == account.is_none())
+            .map(|t| t.number)
+            .max()
+            .unwrap_or(0)
+            + 1;
+        self.reveal_tab = Some(id.clone());
+        self.windows.insert(id.clone(), term);
+        Ok(id)
+    }
+
+    pub(super) fn workspace(&mut self, ui: &mut Ui, id: &str, helper: bool) {
+        let l = look(ui);
+        let account = self.config.accounts.iter().find(|a| !helper && a.id == id).cloned();
+        let bot = self.config.helpers.iter().find(|h| helper && h.id == id).cloned();
+        let Some(name) = account.as_ref().map(|a| &a.name).or_else(|| bot.as_ref().map(|h| &h.name)) else {
+            self.view = View::Overview;
+            return;
+        };
+        let accent = if helper { PEOPLE[0] } else { self.colour(id) };
+        let key = (helper, id.to_owned());
+        let mut tabs: Vec<_> = self
+            .windows
+            .iter()
+            .filter(|(_, t)| t.owner == id && t.helper == helper)
+            .map(|(k, t)| (k.clone(), clip(folder(&t.project), 21), t.exited.is_none()))
+            .collect();
+        tabs.sort_by_key(|t| self.windows[&t.0].number);
+        if !tabs.iter().any(|t| self.selected.get(&key) == Some(&t.0)) {
+            if let Some(last) = tabs.last() {
+                self.selected.insert(key.clone(), last.0.clone());
+            } else {
+                self.selected.remove(&key);
+            }
+        }
+        let mut active = self.selected.get(&key).cloned();
+        ui.horizontal(|ui| {
+            ui.label(bold(clip(name, 22), 22., l.ink));
+            if !tabs.is_empty() {
+                pill(ui, &format!("{} live", tabs.iter().filter(|t| t.2).count()), accent, l.raised);
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if button(ui, if self.details { "Terminal" } else { "Details" }, None) {
+                    self.details = !self.details;
+                }
+                if button(ui, "+ New", Some(accent)) {
+                    if let Some(a) = &account {
+                        self.open_account(a, None, &self.config.project.clone());
+                    }
+                    if let Some(h) = &bot {
+                        self.open_helper(h);
+                    }
+                }
+                self.project_button(ui);
+            });
+        });
+        ui.add_space(5.);
+        if self.details {
+            ScrollArea::vertical()
+                .id_salt(("details", id))
+                .show(ui, |ui| if helper { self.helper_page(ui, id) } else { self.account_page(ui, id) });
+            return;
+        }
+        if !helper {
+            self.banner(ui);
+        }
+        if !tabs.is_empty() {
+            ScrollArea::horizontal().id_salt(("tabs", helper, id)).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    for (window, label, running) in &tabs {
+                        let chosen = active.as_ref() == Some(window);
+                        let ink = if chosen { rgb(0x0E1116) } else { l.ink };
+                        let caption =
+                            format!("{}  {}{}", self.windows[window].number, label, if *running { "" } else { " · Ended" });
+                        let tab = Frame::new()
+                            .fill(if chosen { accent } else { l.raised })
+                            .corner_radius(10)
+                            .inner_margin(Margin::symmetric(5, 1))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 2.;
+                                    let select = ui
+                                        .add(egui::Button::new(bold(&caption, 13., ink)).frame(false).min_size(vec2(0., 30.)))
+                                        .on_hover_text(&self.windows[window].project)
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                    if select.clicked() {
+                                        self.selected.insert(key.clone(), window.clone());
+                                        active = Some(window.clone());
+                                    }
+                                    if ui
+                                        .add(egui::Button::new(bold("×", 17., ink)).frame(false).min_size(vec2(23., 28.)))
+                                        .on_hover_text(format!("Close {caption}"))
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .clicked()
+                                    {
+                                        if *running {
+                                            self.ask(
+                                                "Close this terminal?",
+                                                format!("This will stop {caption} and any work running in that tab."),
+                                                "Close",
+                                                Action::CloseTerminal(window.clone()),
+                                            );
+                                        } else {
+                                            self.close_window(window);
+                                        }
+                                    }
+                                });
+                            });
+                        if chosen && self.reveal_tab.as_ref() == Some(window) {
+                            tab.response.scroll_to_me(Some(Align::Center));
+                            self.reveal_tab = None;
+                        }
+                    }
+                });
+            });
+            ui.add_space(3.);
+        }
+        let session = self
+            .snap
+            .sessions
+            .iter()
+            .find(|s| {
+                !helper
+                    && text(s, "account") == id
+                    && text(s, "state") != "closed"
+                    && active.as_ref().is_none_or(|k| text(s, "window") == k)
+            })
+            .cloned();
+        let jobs: Vec<_> = self.snap.jobs.iter().filter(|j| helper && text(j, "helper") == id).take(8).cloned().collect();
+        let wide = ui.available_width() > 748.;
+        let height = ui.available_height().max(210.);
+        let width = ui.available_width() - if wide { 220. } else { 0. };
+        ui.horizontal_top(|ui| {
+            ui.allocate_ui_with_layout(vec2(width, height), Layout::top_down(Align::Min), |ui| {
+                ui.set_width(width);
+                if let Some(ref window) = active
+                    && let Some(term) = self.windows.get_mut(window)
+                {
+                    ui.push_id(window, |ui| {
+                        ui.set_height(height);
+                        term.show(ui, accent, self.dialog.is_none());
+                    });
+                } else {
+                    ScrollArea::vertical().id_salt(("start", id)).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        if let Some(s) = &session {
+                            card(ui, |ui| {
+                                ui.label(bold("External session", 16., l.ink));
+                                ui.label(plain(text(s, "doing"), 14., accent));
+                                if let Some(prompt) = list(s, "prompts").last().and_then(Value::as_str) {
+                                    ui.label(plain(prompt, 14., l.soft));
+                                }
+                                ui.label(plain(text(s, "last_reply"), 14., l.ink));
+                                ui.label(plain("Reply in the original window, or close it before continuing here.", 13., l.soft));
+                            });
+                        }
+                        ui.add_space(14.);
+                        card(ui, |ui| {
+                            ui.add_space(8.);
+                            ui.label(bold(format!("Open a terminal with {}", name), 20., l.ink));
+                            ui.label(plain(
+                                if bot.as_ref().is_some_and(|h| matches!(h.kind.as_str(), "local" | "custom")) {
+                                    "Send one task at a time. Each task runs independently in the chosen project."
+                                } else {
+                                    "Work here without opening another window. Switch tabs to follow several sessions."
+                                },
+                                14.,
+                                l.soft,
+                            ));
+                            ui.add_space(8.);
+                            ui.horizontal_wrapped(|ui| {
+                                if button(ui, "Open terminal", Some(accent)) {
+                                    if let Some(a) = &account {
+                                        self.open_account(a, None, &self.config.project.clone());
+                                    }
+                                    if let Some(h) = &bot {
+                                        self.open_helper(h);
+                                    }
+                                }
+                                ui.label(plain(clip(&self.config.project, 64), 13., l.soft));
+                            });
+                            ui.add_space(8.);
+                        });
+                        let recent: Vec<_> =
+                            self.chats.iter().flatten().filter(|c| !helper && c.account == id).take(6).cloned().collect();
+                        if !recent.is_empty() {
+                            ui.add_space(10.);
+                            ui.label(bold("Recent chats", 16., l.ink));
+                            for c in recent {
+                                ui.horizontal(|ui| {
+                                    if button(ui, "Continue", None) {
+                                        self.continue_chat(&c);
+                                    }
+                                    ui.vertical(|ui| {
+                                        ui.label(bold(clip(&c.title, 62), 14., l.ink));
+                                        ui.label(plain(clip(folder(&c.project), 48), 12., l.soft));
+                                    });
+                                });
+                            }
+                        }
+                        if helper {
+                            self.activity(ui, Some(id));
+                        }
+                    });
+                }
+            });
+            if wide {
+                ui.separator();
+                ui.vertical(|ui| {
+                    ui.set_width(190.);
+                    ScrollArea::vertical().id_salt(("status", id)).show(ui, |ui| {
+                        let project = active
+                            .as_ref()
+                            .and_then(|k| self.windows.get(k))
+                            .map_or(self.config.project.as_str(), |t| t.project.as_str());
+                        ui.label(bold("Environment", 14., l.ink));
+                        ui.label(plain(clip(folder(project), 25), 13., l.soft)).on_hover_text(project);
+                        ui.add_space(10.);
+                        let usage = if !helper {
+                            self.snap.usage.get(id).copied()
+                        } else if bot.as_ref().is_some_and(|h| h.kind == "codex") {
+                            Some(self.snap.codex)
+                        } else {
+                            None
+                        };
+                        if let Some(u) = usage {
+                            for (title, reading) in [("Week", u.week), ("5 hours", u.five)] {
+                                usage_line(ui, title, reading, accent, self.config.limit_at, false, now());
+                            }
+                        }
+                        if let Some(a) = &account {
+                            ui.horizontal_wrapped(|ui| {
+                                if button(ui, "Hand over", None) {
+                                    self.move_selected(a, session.as_ref(), false);
+                                }
+                                if button(ui, "Fresh chat", None) {
+                                    self.move_selected(a, session.as_ref(), true);
+                                }
+                            });
+                        }
+                        ui.add_space(12.);
+                        ui.label(bold("Activity", 14., l.ink));
+                        if let Some(s) = &session {
+                            ui.label(plain(text(s, "doing"), 13., l.soft));
+                            for (name, status) in tasks_of(s) {
+                                ui.horizontal_top(|ui| {
+                                    task_mark(ui, &status, accent);
+                                    ui.label(plain(name, 13., l.ink));
+                                });
+                            }
+                        } else if jobs.is_empty() {
+                            ui.label(plain(
+                                if active.as_ref().and_then(|id| self.windows.get(id)).is_some_and(|t| t.exited.is_none()) {
+                                    "Terminal connected"
+                                } else {
+                                    "No active tasks"
+                                },
+                                13.,
+                                l.soft,
+                            ));
+                        }
+                        for j in &jobs {
+                            ui.label(plain(text(j, "title"), 13., l.ink));
+                            ui.label(plain(text(j, "status"), 12., accent));
+                        }
+                    });
+                });
+            }
+        });
+    }
+
+    fn move_selected(&mut self, a: &Account, session: Option<&Value>, same: bool) {
+        if let Some(s) = session {
+            self.request_handover(Some(s.clone()), same.then(|| a.clone()));
+        } else {
+            self.fail("Wait for this session to report its first message, or choose a saved chat under Projects.");
+        }
+    }
+}

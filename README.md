@@ -1,0 +1,153 @@
+<div align="center">
+
+<img src="assets/icon.svg" width="96" alt="">
+
+# Shiftover
+
+**Hand over your Claude Code work without starting again.**
+
+A small Windows app that shows how much of each limit you've used, moves work into a fresh chat with a short handover
+sheet, and lets Claude pass jobs to ChatGPT, Gemini or models running on your own PC.
+
+[Download](../../releases) · [Get started](#get-started) · [Local models](#local-models) · [Report a problem](../../issues)
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/overview-dark.png">
+  <img src="docs/images/overview-light.png" width="850" alt="The Shiftover overview: three Claude accounts with weekly and 5-hour usage bars, an offer to hand over, and a live task list">
+</picture>
+
+<sub>All screenshots use sample data.</sub>
+
+</div>
+
+> [!NOTE]
+> Shiftover is in beta and unofficial. It isn't made or endorsed by Anthropic, OpenAI or Google.
+
+## What it does
+
+- **Live usage.** 5-hour and weekly limits with reset times, using the numbers Claude Code itself reports.
+- **Short handovers.** The old chat writes a one-page sheet and a new chat starts from it, so the new one doesn't have to
+  re-read the whole conversation. If the old chat has hit its limit, Shiftover builds a simpler sheet from what it tracked.
+- **Fresh chats.** Do the same on one account when a chat gets long, by hand or automatically.
+- **Saved projects.** Keep your folders in one place and continue any earlier Claude Code chat in one click.
+- **Several accounts.** Keep work and personal accounts signed in side by side, each with its own name, colour and plan.
+- **Effort and model.** Pick them with buttons instead of typing commands, and turn on Ultracode with any effort level. Each
+  account can have its own settings, picked on the Overview or its own page.
+- **Compact at.** Choose Default, 200k, 400k, 600k or 1M tokens under Model. Default keeps Claude Code’s settings.
+  The selection applies when you open or continue a chat. Claude may summarize it before Automatic fresh chat triggers.
+- **Alerts.** A Windows notification and sound when an account is nearly full, and again when it runs out.
+- **Live activity.** See which tasks are done, in progress and up next, and which chat needs you.
+- **Helpers.** Claude can give jobs to ChatGPT (through Codex), Gemini, local models or any command-line program you add.
+
+<img src="docs/images/account.png" width="700" alt="One account's page with large usage numbers and its live task list">
+
+## Get started
+
+You need Windows and [Claude Code](https://code.claude.com/docs) already installed.
+
+1. Download `Shiftover-windows.zip` from [Releases](../../releases) and unzip it to a folder with no spaces in its path, such
+   as `C:\Shiftover`. Keep both `.exe` files together.
+2. Open `shiftover.exe`. The app isn't signed, so Windows may show "unknown publisher". You can check the download against
+   `SHA256SUMS.txt` with `Get-FileHash Shiftover-windows.zip`, or [build it yourself](#build-it-yourself).
+3. Choose a project, then press **Open** on an account. The first one uses your existing Claude Code login.
+4. Work as normal. Usage appears within a minute or so of signing in.
+
+Usage refreshes after each reply in a chat opened from Shiftover, every few minutes while the app is open, and when you press
+**Refresh**. Checking it doesn't use any of your limit. Live tasks come only from chats opened in Shiftover. Those chats use its status line in place of your own, and your Claude settings
+files aren't changed.
+
+### Projects and earlier chats
+
+<img src="docs/images/projects.png" width="700" alt="A project's page with its saved chats, each with Continue, Fresh chat and Hand over buttons">
+
+Every folder you choose is saved under **Projects**, along with the chats Claude Code has stored for it on this PC, including
+ones started outside Shiftover. **Continue** reopens a chat with its full history. For a long chat, **Fresh chat** uses less of
+your limit. Chats that only exist in the cloud don't appear.
+
+### In-app terminals
+
+Select an account or helper, choose a project and press **Open terminal**. Use **+ New** for another tab.
+Click the terminal for keyboard controls, or type into the reply box and press Enter. Use the wheel to scroll
+and **Copy** to copy the visible output. **Details** opens the existing usage and configuration page.
+
+New chats, continued chats and handovers open inside Shiftover. External sessions stay in their original windows.
+Each session has its own ×. Closing a live tab asks first. Finished tabs keep their output until dismissed. Quitting Shiftover closes its live terminals. Codex and Gemini require their respective
+CLIs. Local and custom helpers accept independent tasks, one per line.
+
+### Handing over
+
+Under **Settings → Handover**, edit **Session instructions** to include your own text in new and resumed Claude chats
+and at the top of every handover sheet. Clear the field to send no extra instructions. Changes apply on the next launch.
+
+Press **Hand over** to continue on another account, or **Fresh chat** to continue on the same one. Shiftover also offers a
+handover when an account reaches 90% of a limit, which you can change in Settings. It never switches accounts without your
+click.
+
+To end the old chat as well, turn on **Close the old window after a handover** in Settings. It waits until the new chat has
+started and nothing is running in the old one, and it only closes windows opened since Shiftover started. The old chat stays
+saved under **Projects**.
+
+**Close unused** on the Overview closes every window whose chat has ended or is idle, except the chat you used last.
+
+Background jobs, such as a long test, stay with the old window. A new chat can't take them over, so the sheet lists them and
+tells the new chat to check that each one is alive and making progress before waiting for it.
+
+A short sheet can miss things. It tells the new chat where the old one is saved so it can look up a detail, but read the sheet
+yourself before anything important.
+
+You're responsible for following the terms of each service you use, including any rules about having more than one account.
+
+## Local models
+
+<img src="docs/images/local-models.png" width="700" alt="The page for an Ollama server, with its models and the jobs they have done">
+
+Go to **Settings > Connect local models**, type the address of the PC that runs your models, or `localhost`, and press
+**Connect**. The model list refreshes every 30 seconds.
+
+| Server | Usual port | To allow other PCs |
+| --- | --- | --- |
+| Ollama | 11434 | Set `OLLAMA_HOST=0.0.0.0`, then restart it |
+| llama.cpp | 8080 | `llama-server --host 0.0.0.0 --jinja` |
+| LM Studio | 1234 | Turn on serving to the local network |
+
+> [!WARNING]
+> These servers have no password by default. Allow the port on your private network only, and never open it to the internet.
+
+Then ask Claude something like *"Get Ollama to summarise this project."* Local models can list, read and search the project. With
+**Can edit files** on, they can also change it, but they can't run commands or leave the project folder.
+
+## ChatGPT and Gemini
+
+Install the tool you want, restart Shiftover, then open the helper's page and press **Open** to sign in:
+
+```
+npm install -g @openai/codex
+npm install -g @google/gemini-cli
+```
+
+They're read-only unless you turn on **Can edit files**. Whatever they work on is sent to OpenAI or Google.
+
+## Privacy
+
+Shiftover has no server, no analytics and no account of its own. Settings, activity and handover sheets stay in
+`%LOCALAPPDATA%\Shiftover`, and it never opens your login files. See [SECURITY.md](SECURITY.md) for the details.
+
+## If something goes wrong
+
+- **No usage showing:** press **Refresh** on the account, or send a message in a chat you opened from Shiftover. Limits only appear on paid Claude plans.
+- **"Couldn't find claude":** check that `claude` works in a new terminal, then restart Shiftover.
+- **A local server shows as offline:** open `http://ADDRESS:11434/api/version` (Ollama) or `http://ADDRESS:8080/v1/models`
+  (llama.cpp) in a browser on this PC. If that fails too, it's the server's network setting or firewall.
+- **Anything else:** look in `%LOCALAPPDATA%\Shiftover\errors.log`, then [open an issue](../../issues).
+
+To remove Shiftover, delete its folder and `%LOCALAPPDATA%\Shiftover`. Its notification name is one registry key,
+`HKEY_CURRENT_USER\Software\Classes\AppUserModelId\Shiftover`, which you can delete too.
+
+## Build it yourself
+
+Install [Rust](https://rustup.rs) and Microsoft's C++ Build Tools, then run `cargo build --release --bins`. The two programs
+appear in `target\release`. [CONTRIBUTING.md](CONTRIBUTING.md) explains how the code is laid out.
+
+## Licence
+
+[MIT](LICENSE). The libraries and fonts it includes are listed in [THIRD-PARTY-LICENSES.txt](THIRD-PARTY-LICENSES.txt).

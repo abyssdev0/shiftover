@@ -1,0 +1,25 @@
+# Push a tag such as v1.0.0-beta.1 to build a draft release. Nothing is public until you publish the draft.
+name: Release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo test --locked
+      - run: cargo build --release --locked --bins
+      - run: ./packaging/package.ps1
+        shell: pwsh
+      - name: Create a draft release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          $extra = if ($env:TAG.Contains("-")) { @("--prerelease") } else { @() }
+          gh release create $env:TAG dist/Shiftover-windows.zip dist/SHA256SUMS.txt --draft --generate-notes --title "Shiftover $env:TAG" @extra
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

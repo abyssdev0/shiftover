@@ -1,0 +1,31 @@
+name: Something's broken
+description: Report a problem with Shiftover
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: "Issues are public. Please don't include API keys, email addresses, private code, or anything else you wouldn't want everyone to see. Handover sheets and `errors.log` can contain project details, so read them before pasting."
+  - type: textarea
+    id: happened
+    attributes:
+      label: What happened, and what did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to make it happen again
+    validations:
+      required: true
+  - type: input
+    id: versions
+    attributes:
+      label: Versions
+      placeholder: "Shiftover 1.0.0-beta.1, Windows 11, output of claude --version"
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: Anything useful from errors.log
+      description: "It's in %LOCALAPPDATA%\\Shiftover"
