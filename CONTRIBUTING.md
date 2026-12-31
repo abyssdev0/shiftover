@@ -20,6 +20,8 @@ Build both programs before pressing Open in a development copy: `cargo build --b
 | `src/main.rs` | The window and its main pages |
 | `src/workspace.rs` | Account and helper pages, with their terminal tabs |
 | `src/terminal.rs` | One terminal tab: its program, screen, keyboard and mouse |
+| `src/dash.rs` | Several terminals on one screen |
+| `src/themes.rs` | Colour themes |
 | `src/gallery.rs` | Picture previews and the large view |
 | `src/notify.rs` | Windows notifications |
 | `src/lib.rs` | Accounts, usage, tracking, launching and handover |

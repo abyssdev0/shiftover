@@ -23,6 +23,7 @@ pub struct Terminal {
     /// Where a drag started and where it is now, as row and column.
     selected: Option<(Spot, Spot)>,
     focus: bool,
+    dropped: Option<(Instant, String)>,
     /// Set when something was printed since the last look for pictures.
     printed: Arc<AtomicBool>,
     looked: Instant,
@@ -64,6 +65,7 @@ impl Terminal {
         args: &[String],
         project: &str,
         account: Option<&Account>,
+        env: Option<(&str, &str)>,
     ) -> Res<(String, Self)> {
         if !std::path::Path::new(project).is_dir() {
             return Err("Choose a project folder first.".into());
@@ -72,10 +74,11 @@ impl Terminal {
         let pair = native_pty_system().openpty(size(32, 100)).map_err(|e| e.to_string())?;
         let mut reader = pair.master.try_clone_reader().map_err(|e| e.to_string())?;
         let mut writer = pair.master.take_writer().map_err(|e| e.to_string())?;
-        let child = pair
-            .slave
-            .spawn_command(command(args, project, account, &id))
-            .map_err(|e| format!("Could not open the terminal: {e}"))?;
+        let mut cmd = command(args, project, account, &id);
+        if let Some((key, value)) = env {
+            cmd.env(key, value);
+        }
+        let child = pair.slave.spawn_command(cmd).map_err(|e| format!("Could not open the terminal: {e}"))?;
         drop(pair.slave);
         let screen = Arc::new(Mutex::new(vt100::Parser::new(32, 100, 2500)));
         let parser = screen.clone();
@@ -128,6 +131,7 @@ impl Terminal {
                 input,
                 selected: None,
                 focus: true,
+                dropped: None,
                 printed,
                 looked: Instant::now(),
                 found: Default::default(),
@@ -217,6 +221,33 @@ impl Terminal {
         }
     }
 
+    /// Files dropped on the window go to the terminal under the mouse. Windows only says where that is just after the drop.
+    fn take_dropped(&mut self, ui: &Ui, rect: egui::Rect, focused: bool) {
+        ui.input(|i| {
+            if !i.raw.dropped_files.is_empty() {
+                let paths: Vec<_> = i.raw.dropped_files.iter().map(|f| format!("\"{}\"", f.path().display())).collect();
+                self.dropped = Some((Instant::now(), paths.join(" ") + " "));
+            }
+        });
+        let Some((at, paths)) = self.dropped.take() else { return };
+        if at.elapsed() > Duration::from_secs(2) {
+            return;
+        }
+        // Decide once, so moving over another tile later can't paste there.
+        match ui.input(|i| i.pointer.hover_pos()) {
+            Some(p) if !rect.contains(p) => return,
+            None if at.elapsed() < Duration::from_millis(400) => {
+                self.dropped = Some((at, paths));
+                ui.ctx().request_repaint_after(Duration::from_millis(100));
+                return;
+            }
+            None if !focused => return,
+            _ => {}
+        }
+        self.paste(&paths);
+        self.focus = true;
+    }
+
     pub fn show(&mut self, ui: &mut Ui, accent: Color32, interactive: bool) {
         let l = look(ui);
         let (w, h) = (ui.available_width(), (ui.available_height() - 12.).max(130.));
@@ -290,10 +321,10 @@ impl Terminal {
                 }
             }
         });
-        if focused && self.selected.is_some() && ui.input(|i| i.events.contains(&egui::Event::Copy)) {
+        let mut copied = focused && self.selected.is_some() && ui.input(|i| i.events.contains(&egui::Event::Copy));
+        if copied {
             ui.ctx().copy_text(self.words(false));
             self.selected = None;
-            return; // so the same Ctrl+C doesn't also interrupt the program
         }
         if let Some(exit) = &self.exited {
             let words = painter.layout_no_wrap(exit.clone(), FontId::proportional(13.), l.soft);
@@ -302,12 +333,7 @@ impl Terminal {
             painter.galley(at.min, words, l.soft);
         }
         if interactive && self.exited.is_none() {
-            let dropped = ui.input(|i| i.raw.dropped_files.clone());
-            let paths: Vec<_> = dropped.iter().map(|f| format!("\"{}\"", f.path().display())).collect();
-            if !paths.is_empty() {
-                self.paste(&(paths.join(" ") + " "));
-                self.focus = true;
-            }
+            self.take_dropped(ui, rect, focused);
         }
         if focused && self.exited.is_none() {
             ui.memory_mut(|m| {
@@ -319,6 +345,8 @@ impl Terminal {
             let (events, held) = ui.input(|i| (i.events.clone(), i.modifiers));
             for event in events {
                 let bytes = match event {
+                    // That Ctrl+C copied the selection, so it doesn't also interrupt the program.
+                    egui::Event::Copy if std::mem::take(&mut copied) => continue,
                     egui::Event::Text(s) if held.alt => format!("\x1b{s}").into_bytes(),
                     egui::Event::Text(s) => s.into_bytes(),
                     egui::Event::Paste(s) => {
@@ -562,7 +590,8 @@ mod tests {
         let exe = std::env::current_exe().unwrap();
         let args = [exe.display().to_string(), "--exact".into(), "terminal::tests::console_fixture".into(), "--nocapture".into()];
         let (_, mut term) =
-            Terminal::spawn(egui::Context::default(), "test", &args, exe.parent().unwrap().to_str().unwrap(), None).unwrap();
+            Terminal::spawn(egui::Context::default(), "test", &args, exe.parent().unwrap().to_str().unwrap(), None, None)
+                .unwrap();
         wait(&term, "fixture-ready");
         term.master.as_ref().unwrap().resize(size(28, 88)).unwrap();
         term.paste("hello");
@@ -586,7 +615,7 @@ mod tests {
         let args = ["cmd.exe", "/c", "ping -n 60 127.0.0.1"].map(str::to_owned);
         let mut screens = vec![];
         for _ in 0..5 {
-            let (_, term) = Terminal::spawn(egui::Context::default(), "test", &args, &folder, None).unwrap();
+            let (_, term) = Terminal::spawn(egui::Context::default(), "test", &args, &folder, None, None).unwrap();
             wait(&term, "127.0.0.1");
             screens.push(Arc::downgrade(&term.screen));
         }

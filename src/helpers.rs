@@ -23,6 +23,16 @@ pub struct Tool {
     pub open: [&'static [&'static str]; 2],
 }
 
+impl Tool {
+    pub fn tab_env(&self, edit: bool) -> Option<(&'static str, &'static str)> {
+        // Plan alone still allows writes in its plans folder.
+        (self.kind == "opencode" && !edit).then_some((
+            "OPENCODE_CONFIG_CONTENT",
+            r#"{"permission":{"*":"deny","read":{"*":"allow","*.env":"ask","*.env.*":"ask"},"glob":"allow","grep":"allow"}}"#,
+        ))
+    }
+}
+
 const ON_STDIN: &str = "Do the task given on stdin.";
 
 pub const TOOLS: [Tool; 7] = [
@@ -111,7 +121,7 @@ pub const TOOLS: [Tool; 7] = [
         task: Task::Stdin,
         // Without --standalone it leaves a background service running after the task.
         run: [&["run", "--standalone", "--agent", "plan"], &["run", "--standalone", "--agent", "build"]],
-        open: [&["--standalone"], &["--standalone"]],
+        open: [&["mini", "--standalone", "--agent", "plan"], &["--standalone"]],
     },
 ];
 
@@ -124,7 +134,17 @@ fn every_tool_is_read_only_until_editing_is_allowed() {
     for t in &TOOLS {
         assert!(tool(t.kind).is_some_and(|found| found.program == t.program));
         assert_ne!(t.run[0], t.run[1], "{} ignores the setting", t.name);
-        let words = t.run[0].join(" ");
+        assert_ne!(t.open[0], t.open[1], "{} ignores the setting in its tab", t.name);
+        if t.kind == "opencode" {
+            assert_eq!(t.open[0], ["mini", "--standalone", "--agent", "plan"]);
+            assert_eq!(t.open[1], ["--standalone"]);
+            let (key, value) = t.tab_env(false).unwrap();
+            assert_eq!(key, "OPENCODE_CONFIG_CONTENT");
+            let config: serde_json::Value = serde_json::from_str(value).unwrap();
+            assert_eq!(config["permission"]["*"], "deny");
+            assert!(t.tab_env(true).is_none());
+        }
+        let words = [t.run[0], t.open[0]].concat().join(" ");
         for risky in ["workspace-write", "auto_edit", "auto-edit", "accept", "allow-tool", "search_replace", "yolo", "build"] {
             assert!(!words.contains(risky), "{} could edit files: {words}", t.name);
         }

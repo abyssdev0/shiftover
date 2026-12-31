@@ -6,8 +6,15 @@ fn folder(path: &str) -> &str {
 }
 
 impl App {
-    pub(super) fn launch(&mut self, args: &[String], project: &str, owner: &str, account: Option<&Account>) -> Res<String> {
-        let (id, mut term) = terminal::Terminal::spawn(self.ctx.clone(), owner, args, project, account)?;
+    pub(super) fn launch(
+        &mut self,
+        args: &[String],
+        project: &str,
+        owner: &str,
+        account: Option<&Account>,
+        env: Option<(&str, &str)>,
+    ) -> Res<String> {
+        let (id, mut term) = terminal::Terminal::spawn(self.ctx.clone(), owner, args, project, account, env)?;
         self.view = if account.is_some() { View::Account(owner.into()) } else { View::Helper(owner.into()) };
         self.details = false;
         self.selected.insert((account.is_none(), owner.into()), id.clone());

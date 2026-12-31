@@ -26,7 +26,7 @@ sheet, and lets Claude pass jobs to ChatGPT, Gemini, other AI tools or models ru
 ## What it does
 
 - **Live usage.** 5-hour and weekly limits with reset times, using the numbers Claude Code itself reports.
-- **Short handovers.** The old chat writes a one-page sheet and a new chat starts from it, so the new one doesn't have to
+- **Short handovers.** The old chat writes a short sheet and a new chat starts from it, so the new one doesn't have to
   re-read the whole conversation. If the old chat has hit its limit, Shiftover builds a simpler sheet from what it tracked.
 - **Fresh chats.** Do the same on one account when a chat gets long, by hand or automatically.
 - **Saved projects.** Keep your folders in one place and continue any earlier Claude Code chat in one click.
@@ -36,12 +36,14 @@ sheet, and lets Claude pass jobs to ChatGPT, Gemini, other AI tools or models ru
 - **Compact at.** Choose Default, 200k, 400k, 600k or 1M tokens under Model. Default keeps Claude Code’s settings.
   The selection applies when you open or continue a chat. Claude may summarize it before Automatic fresh chat triggers.
 - **Alerts.** A Windows notification and sound when an account is nearly full, and again when it runs out.
+- **Dash.** Watch several Claude, ChatGPT and other terminals on one screen, and type into any of them.
+- **Themes.** Nine colour themes, each with a light and a dark version.
 - **Live activity.** See which tasks are done, in progress and up next, and which chat needs you.
 - **Pictures.** See the pictures a chat made or looked at beside its terminal.
 - **Helpers.** Claude can give jobs to ChatGPT (through Codex), Gemini, [other AI tools](#other-ai-helpers), local models or any
   command-line program you add.
 
-<img src="docs/images/account.png" width="700" alt="One account's page with large usage numbers and its live task list">
+<img src="docs/images/account.png" width="700" alt="One account's page: its terminal, usage, live task list and the pictures the chat made">
 
 ## Get started
 
@@ -82,9 +84,21 @@ Pictures a chat made or looked at show beside the terminal, newest first. Press 
 network paths.
 
 New chats, continued chats and handovers open inside Shiftover. External sessions stay in their original windows.
-Each session has its own ×. Closing a live tab asks first, and also ends everything
-the tab started. Finished tabs keep their output until dismissed. Quitting Shiftover closes its live terminals.
+Each session has its own ×. Closing a live tab asks first, and also ends what the tab
+started, except a program that detached itself, such as a web browser. Finished tabs keep their output until dismissed. Quitting Shiftover closes its live terminals.
 [Other AI helpers](#other-ai-helpers) need their own command-line tools. Local and custom helpers accept independent tasks, one per line.
+
+### Dash
+
+<img src="docs/images/dash.png" width="700" alt="The Dash with three terminals on one screen, each with its account's name and state">
+
+**Dash** shows your open terminals side by side. Press **+ Open** to start another AI there, use the buttons next to **Show** to
+pick which ones you see, and click a terminal to type into it. Jobs Claude gives to a helper by itself have no terminal, so the
+Dash only names those while they run.
+
+### Themes
+
+Pick light, dark or **Match Windows**, and a colour theme, under **Settings > Appearance**.
 
 ### Handing over
 
@@ -105,7 +119,8 @@ because it stops them.
 A chat you've handed over no longer appears in the Continue lists. It stays saved on its project's page, labelled and last in
 the list.
 
-**Close unused** on the Overview closes every window whose chat has ended or is idle, except the chat you used last.
+**Close unused** on the Overview closes every window whose chat has ended or is idle with no background jobs,
+except the chat you used last.
 
 Background jobs, such as a long test, stay with the old window. A new chat can't take them over, so the sheet lists them and
 tells the new chat to check that each one is alive and making progress before waiting for it.
@@ -155,7 +170,7 @@ The `npm` commands need [Node.js](https://nodejs.org), and the `uv` one needs [u
 > Apart from ChatGPT and Gemini, these are new and haven't been tested on real tasks yet. If one doesn't work,
 > [report it](../../issues).
 
-Shiftover starts them read-only unless you turn on **Can edit files**. Whatever they work on is sent to the company in the table.
+Shiftover asks each tool to stay read-only unless you turn on **Can edit files**. It relies on the tool to respect that. Whatever they work on is sent to the company in the table.
 
 ## Privacy
 

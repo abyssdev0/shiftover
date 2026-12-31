@@ -242,7 +242,7 @@ fn pill(ui: &mut Ui, words: &str, ink: Color32, back: Color32) {
     });
 }
 
-#[derive(Clone, PartialEq)]
+#[derive(Clone, PartialEq, Hash, Debug)]
 enum View {
     Overview,
     Dash,
@@ -501,7 +501,7 @@ impl App {
 
     fn open_account(&mut self, account: &Account, sheet: Option<PathBuf>, project: &str) -> Option<String> {
         let result =
-            claude_args(account, sheet.as_deref()).and_then(|args| self.launch(&args, project, &account.id, Some(account)));
+            claude_args(account, sheet.as_deref()).and_then(|args| self.launch(&args, project, &account.id, Some(account), None));
         match result {
             Ok(opened) => {
                 self.plans_at = 0.0;
@@ -587,6 +587,7 @@ impl App {
     }
 
     fn open_helper(&mut self, helper: &Helper) {
+        let mut env = None;
         let args = match helper.kind.as_str() {
             "local" | "custom" => std::env::current_exe().map_err(|e| e.to_string()).map(|p| {
                 vec![
@@ -599,13 +600,14 @@ impl App {
                 helpers::tool(kind).ok_or_else(|| format!("{} isn't a helper this version knows.", helper.name)).and_then(|t| {
                     let program = find_program(t.program)
                         .map_err(|_| format!("{} isn't installed. Run this, then restart Shiftover:\n\n{}", t.name, t.install))?;
+                    env = t.tab_env(helper.edit);
                     let words = t.open[usize::from(helper.edit)].iter().map(|a| (*a).to_owned());
                     Ok(std::iter::once(program.to_string_lossy().into_owned()).chain(words).collect())
                 })
             }
         };
         let project = self.config.project.clone();
-        if let Err(error) = args.and_then(|args| self.launch(&args, &project, &helper.id, None)) {
+        if let Err(error) = args.and_then(|args| self.launch(&args, &project, &helper.id, None, env)) {
             self.fail(error);
         }
     }
@@ -698,7 +700,7 @@ impl App {
         let Some(account) = self.config.accounts.iter().find(|a| a.id == chat.account).cloned() else { return };
         let session = chat.session();
         let result = continue_args(&account, chat)
-            .and_then(|args| self.launch(&args, text(&session, "project"), &account.id, Some(&account)));
+            .and_then(|args| self.launch(&args, text(&session, "project"), &account.id, Some(&account), None));
         match result {
             Ok(_) => (),
             Err(error) => self.fail(error),
@@ -2098,7 +2100,7 @@ impl eframe::App for App {
                     }
                     _ => {}
                 }
-                ScrollArea::vertical().id_salt("page").auto_shrink([false, false]).show(ui, |ui| {
+                ScrollArea::vertical().id_salt(("page", &self.view)).auto_shrink([false, false]).show(ui, |ui| {
                     Frame::new().inner_margin(Margin { left: 0, right: 12, top: 0, bottom: 20 }).show(ui, |ui| {
                         match self.view.clone() {
                             View::Overview => self.overview(ui),

@@ -241,6 +241,9 @@ fn old_window_closes_only_when_nothing_is_lost() {
         close_step(&closing, &[old, new.clone()], false)
     };
     assert_eq!(step("state", json!("idle")), Close::Now);
+    assert_eq!(close_step(&closing, std::slice::from_ref(&new), false), Close::Wait); // old chat missing
+    assert_eq!(step("asked", json!(0)), Close::Now);
+    assert_eq!(step("asked", json!(1)), Close::Keep);
     assert_eq!(close_step(&closing, std::slice::from_ref(&chat), false), Close::Wait); // new chat hasn't started
     assert_eq!(step("state", json!("working")), Close::Wait);
     assert_eq!(step("background", json!(["npm test"])), Close::Wait);
@@ -252,6 +255,39 @@ fn old_window_closes_only_when_nothing_is_lost() {
     assert_eq!(step("window", json!("w9")), Close::Keep); // reopened somewhere else
     let other = json!({"id":"c","window":"w1","state":"idle","prompts":["x"]});
     assert_eq!(close_step(&closing, &[chat.clone(), new.clone(), other], false), Close::Keep);
+}
+
+#[test]
+fn the_new_window_needs_a_live_chat_with_a_prompt() {
+    let old = json!({"id":"a","window":"w1","state":"idle","background":[],"prompts":["go"]});
+    let closing = Closing { chat: old.clone(), new_window: "w2".into() };
+    let ended = json!({"id":"b","window":"w2","state":"closed","prompts":["Continue"]});
+    let live = json!({"id":"c","window":"w2","state":"working","prompts":[]});
+    for busy in [false, true] {
+        let mut all = [old.clone(), ended.clone(), live.clone()];
+        assert_eq!(close_step(&closing, &all[..2], busy), Close::Wait);
+        assert_eq!(close_step(&closing, &all, busy), Close::Wait);
+        all[2]["prompts"] = json!(["Continue"]);
+        assert_eq!(close_step(&closing, &all, busy), Close::Now);
+    }
+}
+
+#[test]
+fn asking_the_same_thing_twice_keeps_the_old_chat() {
+    let say = |prompt: &str, at: f64| {
+        hook("repeat", "ra2", "UserPromptSubmit", json!({"prompt": prompt}), at);
+        num(&sessions("ra2")[0], "asked")
+    };
+    assert_eq!(say("go", T), 1.0);
+    assert_eq!(say("go", T + 1.0), 2.0);
+    assert_eq!(say("<task-notification id='1'>done", T + 2.0), 2.0);
+
+    let mut old = json!({"id":"a","window":"w1","state":"idle","background":[],"prompts":["go"],"asked":1});
+    let closing = Closing { chat: old.clone(), new_window: "w2".into() };
+    let new = json!({"id":"b","window":"w2","state":"working","prompts":["Continue"]});
+    assert_eq!(close_step(&closing, &[old.clone(), new.clone()], false), Close::Now);
+    old["asked"] = json!(2);
+    assert_eq!(close_step(&closing, &[old, new], false), Close::Keep);
 }
 
 #[test]

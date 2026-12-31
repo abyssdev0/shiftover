@@ -596,6 +596,7 @@ pub fn on_hook(account: &str, data: &Value, at: f64) -> Res<()> {
                 }
                 if !prompt.starts_with("<task-notification") {
                     state["handed_over"] = Value::Null; // it's in use again
+                    state["asked"] = json!(num(state, "asked") + 1.0);
                 }
                 state["limit_hit"] = json!(false);
                 Some(("working", "Thinking".into()))
@@ -1164,15 +1165,26 @@ pub fn run_with_input(mut command: Command, input: &str, mut tick: impl FnMut() 
     let (mut stdin, input) = (child.stdin.take(), input.to_owned());
     std::thread::spawn(move || stdin.take().map(|mut s| s.write_all(input.as_bytes())));
     type Output = (Arc<Mutex<Vec<u8>>>, std::sync::mpsc::Receiver<()>);
+    const MOST: usize = 32 << 20; // bytes kept, so a runaway program can't fill the memory
     fn drain(mut from: impl Read + Send + 'static) -> Output {
         let (send, receive) = std::sync::mpsc::channel();
         let all = Arc::new(Mutex::new(vec![]));
-        let shared = all.clone();
+        let shared = Arc::downgrade(&all);
         std::thread::spawn(move || {
             let mut part = [0; 8192];
-            while let Ok(n @ 1..) = from.read(&mut part) {
-                if let Ok(mut all) = shared.lock() {
-                    all.extend_from_slice(&part[..n]);
+            loop {
+                let n = match from.read(&mut part) {
+                    Ok(0) => break,
+                    Ok(n) => n,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                };
+                // Nobody is waiting for the rest once the other end is gone.
+                let Some(all) = shared.upgrade() else { break };
+                if let Ok(mut all) = all.lock() {
+                    // Keep one extra byte to detect overflow, but always drain the pipe.
+                    let keep = n.min(MOST + 1 - all.len());
+                    all.extend_from_slice(&part[..keep]);
                 }
             }
             let _ = send.send(());
@@ -1195,12 +1207,19 @@ pub fn run_with_input(mut command: Command, input: &str, mut tick: impl FnMut() 
     };
     // A leftover grandchild can hold the pipe open, so after a moment take what has been printed so far.
     let collect = |r: Option<Output>| {
-        r.map_or_else(String::new, |(all, done)| {
-            let _ = done.recv_timeout(Duration::from_secs(5));
-            all.lock().map(|all| String::from_utf8_lossy(&all).into_owned()).unwrap_or_default()
-        })
+        r.map_or_else(
+            || Ok(String::new()),
+            |(all, done)| {
+                let _ = done.recv_timeout(Duration::from_secs(5));
+                let bytes = std::mem::take(&mut *all.lock().unwrap());
+                if bytes.len() > MOST {
+                    return Err(io::Error::other("Program output exceeded 32 MiB."));
+                }
+                Ok(String::from_utf8_lossy(&bytes).into_owned())
+            },
+        )
     };
-    Ok(Finished { ok: status.success(), out: collect(out), err: collect(err) })
+    Ok(Finished { ok: status.success(), out: collect(out)?, err: collect(err)? })
 }
 
 fn for_seconds(seconds: u64) -> impl FnMut() -> bool {
@@ -1436,15 +1455,17 @@ pub enum Close {
 /// background jobs to finish.
 pub fn close_step(closing: &Closing, sessions: &[Value], even_if_busy: bool) -> Close {
     let (id, window) = (text(&closing.chat, "id"), text(&closing.chat, "window"));
-    let Some(old) = sessions.iter().find(|s| text(s, "id") == id) else { return Close::Keep };
+    // Its file can be unreadable for a moment.
+    let Some(old) = sessions.iter().find(|s| text(s, "id") == id) else { return Close::Wait };
     let real = |p: &&Value| !p.as_str().unwrap_or("").starts_with("<task-notification");
     let last = |s: &Value| list(s, "prompts").iter().rev().find(real).cloned().unwrap_or_default();
-    let typed_again = last(old) != last(&closing.chat);
+    let typed_again = num(old, "asked") != num(&closing.chat, "asked") || last(old) != last(&closing.chat);
     let shared = sessions.iter().any(|s| text(s, "id") != id && text(s, "window") == window && text(s, "state") != "closed");
     if window.is_empty() || text(old, "window") != window || text(old, "state") == "closed" || typed_again || shared {
         return Close::Keep;
     }
-    let started = sessions.iter().any(|s| text(s, "window") == closing.new_window && !list(s, "prompts").is_empty());
+    let live = |s: &Value| text(s, "window") == closing.new_window && text(s, "state") != "closed";
+    let started = sessions.iter().any(|s| live(s) && list(s, "prompts").iter().any(|p| real(&p)));
     // No count at all means Claude Code didn't say, so the window is left alone.
     if started && text(old, "state") == "idle" && (even_if_busy || nothing_running(old)) { Close::Now } else { Close::Wait }
 }

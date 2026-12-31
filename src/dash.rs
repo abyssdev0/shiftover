@@ -83,7 +83,7 @@ impl App {
             });
             return;
         }
-        if tabs.len() > 1 {
+        if tabs.len() > 1 || tabs.iter().any(|t| self.windows_off.contains(&t.1)) {
             ui.horizontal_wrapped(|ui| {
                 ui.label(plain("Show", 13., l.soft));
                 for (_, id, name, colour) in &tabs {
