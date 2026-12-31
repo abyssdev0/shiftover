@@ -28,13 +28,13 @@ sheet, and lets Claude pass jobs to ChatGPT, Gemini, other AI tools or models ru
 - **Live usage.** 5-hour and weekly limits with reset times, using the numbers Claude Code itself reports.
 - **Short handovers.** The old chat writes a short sheet and a new chat starts from it, so the new one doesn't have to
   re-read the whole conversation. If the old chat has hit its limit, Shiftover builds a simpler sheet from what it tracked.
-- **Fresh chats.** Do the same on one account when a chat gets long, by hand or automatically.
+- **Fresh chats.** Open a clean terminal in one click, in any project, with nothing carried over.
 - **Saved projects.** Keep your folders in one place and continue any earlier Claude Code chat in one click.
 - **Several accounts.** Keep work and personal accounts signed in side by side, each with its own name, colour and plan.
 - **Effort and model.** Pick them with buttons instead of typing commands, and turn on Ultracode with any effort level. Each
   account can have its own settings, picked on its own page or on the Overview, where **Change** shows the buttons.
 - **Compact at.** Choose Default, 200k, 400k, 600k or 1M tokens under Model. Default keeps Claude Code’s settings.
-  The selection applies when you open or continue a chat. Claude may summarize it before Automatic fresh chat triggers.
+  The selection applies when you open or continue a chat. Claude may summarize it before an automatic handover triggers.
 - **Alerts.** A Windows notification and sound when an account is nearly full, and again when it runs out.
 - **Dash.** Watch several Claude, ChatGPT and other terminals on one screen, and type into any of them.
 - **Themes.** Nine colour themes, each with a light and a dark version.
@@ -53,7 +53,7 @@ You need Windows and [Claude Code](https://code.claude.com/docs) already install
    as `C:\Shiftover`. Keep both `.exe` files together.
 2. Open `shiftover.exe`. The app isn't signed, so Windows may show "unknown publisher". You can check the download against
    `SHA256SUMS.txt` with `Get-FileHash Shiftover-windows.zip`, or [build it yourself](#build-it-yourself).
-3. Choose a project, then press **Open** on an account. The first one uses your existing Claude Code login.
+3. Choose a project, then press **Fresh chat** on an account. The first one uses your existing Claude Code login.
 4. Work as normal. Usage appears within a minute or so of signing in.
 
 Usage refreshes after each reply in a chat opened from Shiftover, every few minutes while the app is open, and when you press
@@ -65,15 +65,19 @@ files aren't changed.
 <img src="docs/images/projects.png" width="700" alt="A project's page with its saved chats, each with Continue, Fresh chat and Hand over buttons">
 
 Every folder you choose is saved under **Projects**, along with the chats Claude Code has stored for it on this PC, including
-ones started outside Shiftover. **Continue** reopens a chat with its full history. For a long chat, **Fresh chat** uses less of
-your limit. Chats that only exist in the cloud don't appear.
+ones started outside Shiftover. **Continue** reopens a chat with its full history, or shows its tab if it's already open. For a long chat, **Hand over** uses less of
+your limit. **Fresh chat** opens a clean terminal in that chat's project. Chats that only exist in the cloud don't appear.
 
 ### In-app terminals
 
-Select an account or helper, choose a project and press **Open terminal**. Use **+ New** for another tab.
+Select an account or helper and press **Open terminal**. Use **+ New** for another tab in your default project, or **+ New in**
+to pick a project for that tab only. The other tabs and the default stay as they are. The **Default** button on the Overview
+changes where new tabs open.
 Click the terminal and type straight into it. Use the wheel to scroll. **Details** opens the existing usage and configuration
 page.
 
+- **Send now:** in a Claude tab, double-click the terminal. It sends what you typed and any waiting messages right away, even
+  while Claude is working. It needs Claude Code 2.1.275 or newer. Enter still works as usual.
 - **Copy:** drag to select, then press Ctrl+C. With nothing selected, Ctrl+C interrupts as usual.
 - **Paste:** press Ctrl+V, or right-click and choose **Paste**. This works with text copied from any other window. It works with a
   copied picture too, if the tool in the tab can read one.
@@ -92,7 +96,7 @@ started, except a program that detached itself, such as a web browser. Finished 
 
 <img src="docs/images/dash.png" width="700" alt="The Dash with three terminals on one screen, each with its account's name and state">
 
-**Dash** shows your open terminals side by side. Press **+ Open** to start another AI there, use the buttons next to **Show** to
+**Dash** shows your open terminals side by side. Press **+ Open** and pick an AI and a project to start it there, use the buttons next to **Show** to
 pick which ones you see, and click a terminal to type into it. Jobs Claude gives to a helper by itself have no terminal, so the
 Dash only names those while they run.
 
@@ -105,7 +109,9 @@ Pick light, dark or **Match Windows**, and a colour theme, under **Settings > Ap
 Under **Settings → Handover**, edit **Session instructions** to include your own text in new and resumed Claude chats
 and at the top of every handover sheet. Clear the field to send no extra instructions. Changes apply on the next launch.
 
-Press **Hand over** to continue on another account, or **Fresh chat** to continue on the same one. Shiftover also offers a
+Press **Hand over** to continue in a new chat on the account with the most room. If no other account has room, it uses the same
+one. **Fresh chat** doesn't hand anything over. To move long chats to a new one on the same account, turn on **Automatic handover
+on the same account** in Settings. Shiftover also offers a
 handover when an account reaches 90% of a limit, which you can change in Settings. It never switches accounts without your
 click.
 
@@ -118,6 +124,9 @@ because it stops them.
 
 A chat you've handed over no longer appears in the Continue lists. It stays saved on its project's page, labelled and last in
 the list.
+
+Claude tabs you haven't used for 2 hours close by themselves, unless something is running in them or the tab is on screen. The chat
+stays saved, but anything you typed and didn't send is lost. Change the time or turn it off under **Settings > Handover**.
 
 **Close unused** on the Overview closes every window whose chat has ended or is idle with no background jobs,
 except the chat you used last.

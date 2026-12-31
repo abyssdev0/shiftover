@@ -44,7 +44,6 @@ impl App {
             })
             .collect();
         tabs.sort_by_key(|t| t.0);
-        let mut open: Option<(bool, String)> = None;
         ui.horizontal(|ui| {
             ui.label(bold("Dash", 22., l.ink));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -52,26 +51,12 @@ impl App {
                 egui::containers::menu::MenuButton::from_button(add.min_size(vec2(0., 32.))).ui(ui, |ui| {
                     let accounts = self.config.accounts.iter().map(|a| (false, &a.id, &a.name));
                     for (helper, id, name) in accounts.chain(self.config.helpers.iter().map(|h| (true, &h.id, &h.name))) {
-                        if ui.button(clip(name, 30)).clicked() {
-                            open = Some((helper, id.clone()));
-                            ui.close();
-                        }
+                        ui.menu_button(clip(name, 30), |ui| self.places(ui, helper, id));
                     }
                 });
                 self.project_button(ui);
             });
         });
-        if let Some((helper, id)) = open {
-            let project = self.config.project.clone();
-            if let Some(a) = self.config.accounts.iter().find(|a| !helper && a.id == id).cloned() {
-                self.open_account(&a, None, &project);
-            }
-            if let Some(h) = self.config.helpers.iter().find(|h| helper && h.id == id).cloned() {
-                self.open_helper(&h);
-            }
-            self.view = View::Dash;
-            return;
-        }
         if tabs.is_empty() {
             card(ui, |ui| {
                 ui.label(bold("Watch several AIs at once", 18., l.ink));
@@ -136,7 +121,7 @@ impl App {
 
     fn tile(&mut self, ui: &mut Ui, id: &str, name: &str, colour: Color32, interactive: bool) {
         let l = look(ui);
-        let chat = self.snap.sessions.iter().find(|s| text(s, "window") == id && text(s, "state") != "closed");
+        let chat = chat_in_window(&self.snap.sessions, id).filter(|s| text(s, "state") != "closed");
         let (state, ink) = match chat.map(|s| text(s, "state")) {
             Some("working") => (text(chat.unwrap_or(&Value::Null), "doing").to_owned(), colour),
             Some("waiting") => ("Needs you".into(), WARN),
@@ -147,6 +132,9 @@ impl App {
             let (dot, _) = ui.allocate_exact_size(vec2(10., 10.), Sense::hover());
             ui.painter().circle_filled(dot.center(), 5., colour);
             ui.label(bold(name, 14., l.ink));
+            if let Some(term) = self.windows.get(id) {
+                ui.label(plain(clip(folder_name(&term.project), 18), 12.5, l.soft)).on_hover_text(&term.project);
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let link = egui::Label::new(bold("Go to tab", 12., accent())).sense(Sense::click());
                 if ui.add(link).on_hover_cursor(egui::CursorIcon::PointingHand).clicked()

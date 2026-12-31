@@ -7,7 +7,45 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-const HELPER_TIMEOUT: f64 = 15.0 * 60.0;
+/// A helper that shows no sign of work for this long is stopped. One that keeps working has no limit.
+/// Some tools print nothing until they finish, so this can't be short.
+const QUIET_LIMIT: f64 = 60.0 * 60.0;
+
+/// Notices when a helper has stopped getting anywhere.
+struct Watch {
+    started: f64,
+    moved: f64,
+    sign: String,
+    /// What to tell the chat if this stopped the helper.
+    why: Option<String>,
+}
+
+impl Watch {
+    fn new(at: f64) -> Self {
+        Self { started: at, moved: at, sign: String::new(), why: None }
+    }
+
+    /// `sign` is anything that changes while the helper works. Returns false once it should be stopped.
+    fn go_on(&mut self, sign: String, cancelled: bool, at: f64) -> bool {
+        if self.why.is_some() {
+            return false;
+        }
+        if sign != self.sign {
+            (self.sign, self.moved) = (sign, at);
+        }
+        if cancelled {
+            self.why = Some("was cancelled".into());
+        } else if at - self.moved >= QUIET_LIMIT {
+            let minutes = |seconds: f64| (seconds / 60.0).round();
+            self.why = Some(format!(
+                "stopped after {} minutes, because it showed no progress for {} minutes. Any files it changed are still changed",
+                minutes(at - self.started),
+                minutes(QUIET_LIMIT)
+            ));
+        }
+        self.why.is_none()
+    }
+}
 
 fn read_stdin() -> Value {
     let mut bytes = vec![];
@@ -71,7 +109,7 @@ fn run_local(helper: &Helper, project: &str, task: &str, tick: &mut dyn FnMut(&s
         let (doing, tokens) = news.lock().map(|n| n.clone()).unwrap_or_default();
         if !tick(&doing, tokens) {
             stop.store(true, Ordering::Relaxed);
-            return Err("it was stopped or ran out of time".into());
+            return Err("it was stopped".into());
         }
     }
 }
@@ -120,13 +158,17 @@ fn run_helper(account: &str, args: &Value, cancelled: &dyn Fn() -> bool) -> (Str
         (job["model"], job["beat"]) = (json!(wanted), json!(now()));
         let _ = write_json(&path, &job);
         let helper = &helper;
+        let mut watch = Watch::new(started);
         let result = run_local(helper, &project, task, &mut |doing, tokens| {
             if now() - num(&job, "beat") > 5.0 || text(&job, "doing") != doing {
                 (job["beat"], job["doing"], job["tokens"]) = (json!(now()), json!(doing), json!(tokens));
                 let _ = write_json(&path, &job);
             }
-            !cancelled() && now() - started < HELPER_TIMEOUT
+            watch.go_on(format!("{doing} {tokens}"), cancelled(), now())
         });
+        if let Some(why) = watch.why {
+            return stopped(&path, job, &format!("{} {why}.", helper.name));
+        }
         let (answer, failed) = match result {
             Ok(answer) => {
                 job["tokens"] = json!(answer.tokens);
@@ -137,18 +179,23 @@ fn run_helper(account: &str, args: &Value, cancelled: &dyn Fn() -> bool) -> (Str
         return finish(&path, job, &answer, failed);
     }
     let file = path.with_extension("task.txt");
+    let mut watch = Watch::new(started);
     let result = helper_command(helper, task, &file).and_then(|(mut command, input)| {
         command.current_dir(&project);
-        run_with_input(command, input, || {
+        run_watched(command, input, |printed| {
             if now() - num(&job, "beat") > 5.0 {
                 job["beat"] = json!(now());
                 let _ = write_json(&path, &job);
             }
-            !cancelled() && now() - started < HELPER_TIMEOUT
+            watch.go_on(printed.to_string(), cancelled(), now())
         })
         .map_err(|e| e.to_string())
     });
     let _ = std::fs::remove_file(&file);
+    if let Some(why) = watch.why {
+        let (out, err) = result.map(|done| (done.out, done.err)).unwrap_or_default();
+        return stopped(&path, job, &format!("{} {why}.\n{}\n{}", helper.name, out.trim(), clip_end(&err, 2000)));
+    }
     let (answer, failed) = match result {
         Ok(done) if done.ok && !done.out.trim().is_empty() => (done.out.trim().to_owned(), false),
         Ok(done) => (format!("{} failed.\n{}\n{}", helper.name, done.out.trim(), clip_end(&done.err, 2000)), true),
@@ -157,11 +204,19 @@ fn run_helper(account: &str, args: &Value, cancelled: &dyn Fn() -> bool) -> (Str
     finish(&path, job, &answer, failed)
 }
 
-fn finish(path: &std::path::Path, mut job: Value, answer: &str, failed: bool) -> (String, bool) {
-    job["status"] = json!(if failed { "failed" } else { "done" });
+fn finish(path: &std::path::Path, job: Value, answer: &str, failed: bool) -> (String, bool) {
+    end(path, job, answer, if failed { "failed" } else { "done" })
+}
+
+fn stopped(path: &std::path::Path, job: Value, answer: &str) -> (String, bool) {
+    end(path, job, answer, "stopped")
+}
+
+fn end(path: &std::path::Path, mut job: Value, answer: &str, status: &str) -> (String, bool) {
+    job["status"] = json!(status);
     job["ended"] = json!(now());
     let _ = write_json(path, &job);
-    (clip(answer, 60_000), failed)
+    (clip(answer, 60_000), status != "done")
 }
 
 fn tools() -> Value {
@@ -212,8 +267,8 @@ fn serve(account: &str) {
             let _ = writeln!(out, "{message}").and_then(|()| out.flush());
         }
     };
-    for line in std::io::stdin().lock().lines().map_while(Result::ok) {
-        let Ok(message) = serde_json::from_str::<Value>(&line) else { continue };
+    for line in std::io::stdin().lock().split(b'\n').map_while(Result::ok) {
+        let Ok(message) = serde_json::from_slice::<Value>(&line) else { continue };
         let (id, params) = (message["id"].clone(), message["params"].clone());
         let done = |answer: &str, failed: bool| json!({"content": [{"type": "text", "text": answer}], "isError": failed});
         match text(&message, "method") {
@@ -318,4 +373,27 @@ fn main() {
     if let Err(error) = result {
         log_error(&format!("{mode}: {error}"));
     } // tracking must never interrupt Claude's own work
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_helper_that_gets_nowhere_is_stopped() {
+        let mut busy = Watch::new(0.0);
+        for minute in 1..=600 {
+            assert!(busy.go_on(minute.to_string(), false, f64::from(minute) * 60.0), "still working after {minute} minutes");
+        }
+        assert!(busy.go_on("600".into(), false, 659.0 * 60.0));
+        assert!(!busy.go_on("600".into(), false, 660.0 * 60.0));
+        assert!(busy.why.as_ref().unwrap().starts_with("stopped after 660 minutes"));
+        assert!(!busy.go_on("late".into(), false, 661.0 * 60.0), "it's already being stopped");
+
+        let mut silent = Watch::new(0.0);
+        assert!(silent.go_on("0".into(), false, 1.0) && silent.go_on("0".into(), false, 16.0 * 60.0));
+        let mut cancelled = Watch::new(0.0);
+        assert!(!cancelled.go_on("1".into(), true, 1.0));
+        assert_eq!(cancelled.why.as_deref(), Some("was cancelled"));
+    }
 }

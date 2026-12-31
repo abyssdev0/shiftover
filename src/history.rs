@@ -154,8 +154,8 @@ impl History {
 pub fn add_words(session: &mut Value) {
     let Ok(file) = File::open(text(session, "transcript")) else { return };
     let (mut prompts, mut reply) = (Vec::<String>::new(), String::new());
-    for line in BufReader::new(file).lines().map_while(Result::ok) {
-        let Ok(line) = serde_json::from_str::<Value>(&line) else { continue };
+    for line in BufReader::new(file).split(b'\n').map_while(Result::ok) {
+        let Ok(line) = serde_json::from_slice::<Value>(&line) else { continue };
         if let Some(said) = typed(&line) {
             prompts.push(clip(&said, 1200));
             if prompts.len() > 8 {

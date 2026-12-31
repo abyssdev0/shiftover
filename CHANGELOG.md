@@ -8,18 +8,23 @@ First public version.
 - Usage refreshes by itself and on request, and shows how old each reading is
 - Hand work to a new chat through a short handover sheet, on another account or the same one
 - Saved projects, with one-click continue for earlier Claude Code chats
-- Optional automatic fresh chat when a conversation gets long
+- **Fresh chat** opens a clean terminal, and **Hand over** also works when you have one account
+- Optional automatic handover on the same account when a conversation gets long
 - Remembers handed-over chats, and notices when a chat's window is closed
 - Optional closing of the old tab after a handover, even with background jobs running if you choose, and a button to close
   unused windows
 - Terminals inside the app, with typing, selecting, copying, pasting from other windows and dropping files
+- Each terminal can have its own project, without changing the default for the others
+- Claude tabs you haven't used for a while close by themselves. The chats stay saved
+- Double-click a Claude tab to send your message right away
 - Closing a tab also ends what it started
-- Previews of the pictures a chat made or looked at, with a large view
+- Previews of the pictures a chat made or looked at, with a large view, also for chats opened by an older version
+- Updates also reach chats that are already open
 - Buttons for effort, Ultracode and model, shared or set per account
 - Windows notifications when an account is nearly full or used up
 - Live task lists and activity
 - A Dash that shows several terminals on one screen
 - Nine colour themes, each in light and dark
-- ChatGPT, Gemini, local models and custom programs as helpers
+- ChatGPT, Gemini, local models and custom programs as helpers. One is stopped only after 60 minutes without progress
 - Grok, Copilot, Qwen, Mistral and OpenCode as helpers. These are new and not yet tested on real tasks
 - Ollama, llama.cpp and LM Studio connections with live model lists

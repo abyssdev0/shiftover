@@ -199,6 +199,8 @@ pub struct Config {
     pub close_old: bool,
     /// Closes it even if background jobs are still running in it.
     pub close_busy: bool,
+    pub close_idle: bool,
+    pub idle_hours: f64,
     pub theme: String,
 }
 
@@ -222,6 +224,8 @@ impl Default for Config {
             context_at: 60.0,
             close_old: false,
             close_busy: false,
+            close_idle: true,
+            idle_hours: 2.0,
             theme: "classic".into(),
         }
     }
@@ -285,6 +289,8 @@ impl Config {
         config.alert_at = saved["alert_at"].as_f64().unwrap_or(config.alert_at);
         config.close_old = saved["close_old"].as_bool().unwrap_or(false);
         config.close_busy = saved["close_busy"].as_bool().unwrap_or(false);
+        config.close_idle = saved["close_idle"].as_bool().unwrap_or(config.close_idle);
+        config.idle_hours = saved["idle_hours"].as_f64().unwrap_or(config.idle_hours);
         config.theme = s(saved, "theme");
         config.context_at = saved["context_at"].as_f64().unwrap_or(config.context_at);
         config.auto_fresh = saved["auto_fresh"].as_bool().unwrap_or(false);
@@ -315,7 +321,7 @@ impl Config {
             &data_dir().join("config.json"),
             &json!({
             "accounts": accounts, "helpers": helpers, "projects": self.projects, "effort": self.effort, "model": self.model, "compact_at": self.compact_at, "ultracode": self.ultracode, "alerts": self.alerts, "alert_at": self.alert_at, "project": self.project, "limit_at": self.limit_at,
-            "auto_fresh": self.auto_fresh, "context_at": self.context_at, "close_old": self.close_old, "close_busy": self.close_busy, "theme": self.theme}),
+            "auto_fresh": self.auto_fresh, "context_at": self.context_at, "close_old": self.close_old, "close_busy": self.close_busy, "close_idle": self.close_idle, "idle_hours": self.idle_hours, "theme": self.theme}),
         )
     }
 
@@ -345,6 +351,33 @@ impl Config {
         if !self.projects.iter().any(|p| history::same_folder(p, folder)) {
             self.projects.push(folder.to_owned());
         }
+    }
+
+    /// Folders a new terminal can open in, as a name and a path. The default comes first.
+    pub fn places(&self) -> Vec<(String, String)> {
+        let mut folders: Vec<&String> = vec![];
+        for folder in std::iter::once(&self.project).chain(&self.projects).filter(|f| !f.is_empty()) {
+            if !folders.iter().any(|f| history::same_folder(f, folder)) {
+                folders.push(folder);
+            }
+        }
+        let name = |path: &str| path.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next().unwrap_or(path).to_owned();
+        folders
+            .iter()
+            .map(|folder| {
+                let mut words = name(folder);
+                // Two folders can share a name, so those also say where they are.
+                if folders.iter().filter(|f| name(f).eq_ignore_ascii_case(&words)).count() > 1
+                    && let Some(parent) = Path::new(folder).parent()
+                {
+                    words += &format!(" in {}", name(&parent.to_string_lossy()));
+                }
+                if history::same_folder(folder, &self.project) {
+                    words += " (default)";
+                }
+                (words, (*folder).clone())
+            })
+            .collect()
     }
 
     fn taken(&self, id: &str) -> bool {
@@ -542,7 +575,13 @@ fn background_jobs(jobs: &Value) -> Value {
         let words = ["command", "description", "type"].map(|key| text(job, key));
         clip(words.into_iter().find(|w| !w.is_empty()).unwrap_or("a job"), 300)
     };
-    json!(jobs.as_array().map(|jobs| jobs.iter().map(name).collect::<Vec<_>>()))
+    json!(jobs.as_array().map(|jobs| jobs.iter().filter(|job| unfinished(job)).map(name).collect::<Vec<_>>()))
+}
+
+/// Watchers only report and may never end, so they don't count as work.
+fn unfinished(job: &Value) -> bool {
+    !matches!(text(job, "type"), "monitor" | "hook")
+        && !matches!(text(job, "status"), "completed" | "failed" | "killed" | "cancelled")
 }
 
 fn nothing_running(chat: &Value) -> bool {
@@ -558,19 +597,14 @@ fn push_capped(state: &mut Value, key: &str, value: String, keep_first: usize, m
     }
 }
 
-/// Pictures shown beside a chat. The newest is last.
-const PICTURES: usize = 12;
-
-fn pictures_in(event: &str, tool: &str, data: &Value) -> Vec<String> {
+fn pictures_in(event: &str, tool: &str, data: &Value) -> Vec<PathBuf> {
     let folder = Path::new(text(data, "cwd"));
-    let found = match event {
-        "PostToolUse" if !matches!(tool, "Grep" | "Glob") => {
-            pictures::from_tool(&data["tool_input"], &data["tool_response"], folder)
-        }
-        "Stop" => pictures::from_tool(&Value::Null, &data["last_assistant_message"], folder),
+    let at = SystemTime::now();
+    match event {
+        "PostToolUse" => pictures::from_step(tool, &data["tool_input"], &data["tool_response"], folder, at),
+        "Stop" => pictures::from_tool(&Value::Null, &data["last_assistant_message"], folder, at),
         _ => vec![],
-    };
-    found.into_iter().map(|p| p.to_string_lossy().into_owned()).collect()
+    }
 }
 
 pub fn on_hook(account: &str, data: &Value, at: f64) -> Res<()> {
@@ -582,19 +616,14 @@ pub fn on_hook(account: &str, data: &Value, at: f64) -> Res<()> {
         if text(state, "project").is_empty() {
             state["project"] = data["cwd"].clone();
         }
-        if !pictures.is_empty() {
-            let mut all: Vec<_> = list(state, "pictures").iter().filter_map(Value::as_str).map(str::to_owned).collect();
-            all.retain(|p| !pictures.contains(p));
-            all.extend(pictures);
-            state["pictures"] = json!(all[all.len().saturating_sub(PICTURES)..]);
-        }
+        pictures::add(state, &pictures);
         let next: Option<(&str, String)> = match event {
             "UserPromptSubmit" => {
                 let prompt = text(data, "prompt").trim();
                 if !prompt.is_empty() {
                     push_capped(state, "prompts", clip(prompt, 1200), 1, 8);
                 }
-                if !prompt.starts_with("<task-notification") {
+                if !automatic(prompt) {
                     state["handed_over"] = Value::Null; // it's in use again
                     state["asked"] = json!(num(state, "asked") + 1.0);
                 }
@@ -618,6 +647,7 @@ pub fn on_hook(account: &str, data: &Value, at: f64) -> Res<()> {
             }
             "PermissionRequest" => Some(("waiting", format!("Needs your OK: {}", describe(tool, args)))),
             "Stop" => {
+                state["crons"] = json!(list(data, "session_crons").len());
                 state["background"] = background_jobs(&data["background_tasks"]);
                 state["last_reply"] = json!(clip_end(text(data, "last_assistant_message"), 3000));
                 Some(("idle", "Finished, your turn".into()))
@@ -664,6 +694,154 @@ pub fn load_sessions(max_age: f64, at: f64) -> Vec<Value> {
     found.retain(|s| at - num(s, "seen") < max_age);
     newest_first(&mut found, "seen");
     found
+}
+
+/// The chat a tab is showing. A tab can have had several, so the newest one that's still open wins.
+pub fn chat_in_window<'a>(sessions: &'a [Value], window: &str) -> Option<&'a Value> {
+    let rank = |s: &Value| ((text(s, "state") != "closed", in_background(s)), num(s, "seen"));
+    sessions.iter().filter(|s| text(s, "window") == window).max_by(|a, b| {
+        let (a, b) = (rank(a), rank(b));
+        a.0.cmp(&b.0).then(a.1.total_cmp(&b.1))
+    })
+}
+
+fn in_background(chat: &Value) -> bool {
+    chat["in_background"].as_bool() == Some(true)
+}
+
+/// A prompt no person typed: a finished job, or a message from another chat.
+fn automatic(prompt: &str) -> bool {
+    prompt.starts_with("<task-notification") || prompt.starts_with("<cross-session-message")
+}
+
+fn used(chat: &Value) -> bool {
+    !list(chat, "prompts").is_empty()
+}
+
+/// What Claude Code's background service is running.
+#[derive(Clone, Default)]
+pub struct Background {
+    /// Each background chat, and whether someone is looking at it.
+    pub watched: HashMap<String, bool>,
+    /// What Claude Code calls each one, for opening it again.
+    pub jobs: HashMap<String, String>,
+    /// Chats that were moved to the background, and the job that carries each one on as a copy.
+    pub parked: HashMap<String, String>,
+}
+
+pub fn background_chats(accounts: &[Account]) -> Background {
+    let mut found = Background::default();
+    let mut own: HashMap<String, (f64, String)> = HashMap::new();
+    for account in accounts {
+        let base = if account.dir.is_empty() { home().join(".claude") } else { expand(&account.dir) };
+        for entry in fs::read_dir(base.join("sessions")).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.extension().is_none_or(|e| e != "json") {
+                continue;
+            }
+            let Some(chat) = read_json(&path) else { continue };
+            let id = text(&chat, "sessionId").to_owned();
+            if text(&chat, "kind") == "bg" {
+                // It goes on a command line, so anything that could pass for an option is left out.
+                let job = text(&chat, "jobId");
+                if job.starts_with(|c: char| c.is_ascii_alphanumeric())
+                    && job.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+                {
+                    found.jobs.insert(id.clone(), job.to_owned());
+                }
+                found.watched.insert(id, chat["unwatched"].as_bool() != Some(true));
+            } else {
+                // The same chat may have been opened again since, so the newest program counts.
+                let newest = own.entry(id).or_default();
+                if num(&chat, "startedAt") >= newest.0 {
+                    *newest = (num(&chat, "startedAt"), text(&chat, "parkedJobId").to_owned());
+                }
+            }
+        }
+    }
+    found.parked = own.into_iter().filter(|(_, (_, job))| !job.is_empty()).map(|(id, (_, job))| (id, job)).collect();
+    found
+}
+
+/// An open tab.
+pub struct Tab {
+    pub window: String,
+    pub account: String,
+    pub project: String,
+    /// The background chat it was opened to show, if any.
+    pub job: String,
+}
+
+/// A background chat names the tab its service was started from, which is often another one or long gone. Claude Code doesn't
+/// say which tab shows it, so it's matched here, best clue first. When that isn't clear it has no tab. `showing` remembers
+/// each match, so a new tab in the same project can't confuse it.
+pub fn place_background_chats(
+    sessions: &mut [Value],
+    background: &Background,
+    tabs: &[Tab],
+    showing: &mut HashMap<String, String>,
+) {
+    for s in sessions.iter_mut() {
+        if let Some(watched) = background.watched.get(text(s, "id")) {
+            s["in_background"] = json!(true);
+            s["unwatched"] = json!(!watched);
+            s["window"] = Value::Null;
+        } else if background.parked.contains_key(text(s, "id")) {
+            s["state"] = json!("closed"); // its copy in the background carries on instead
+            s["parked"] = json!(true);
+        }
+    }
+    struct View<'a> {
+        tab: &'a Tab,
+        /// The tab's own chat has ended or moved, so it can only be showing a background one.
+        sure: bool,
+        job: String,
+    }
+    let mut views: Vec<View> = vec![];
+    for tab in tabs {
+        let own: Vec<&Value> = sessions.iter().filter(|s| text(s, "window") == tab.window).collect();
+        let ended = own.iter().all(|s| text(s, "state") == "closed");
+        let moved = own.iter().find_map(|s| background.parked.get(text(s, "id"))).unwrap_or(&tab.job);
+        let job = moved.clone();
+        if (!own.is_empty() || !job.is_empty()) && own.iter().all(|s| text(s, "state") == "closed" || !used(s)) {
+            views.push(View { tab, sure: ended || !job.is_empty(), job });
+        }
+    }
+    let mut chats: Vec<&Value> =
+        sessions.iter().filter(|s| background.watched.get(text(s, "id")) == Some(&true) && used(s)).collect();
+    let account = |v: &View, s: &Value| v.tab.account == text(s, "account");
+    let project = |v: &View, s: &Value| account(v, s) && history::same_folder(&v.tab.project, text(s, "project"));
+    let before = |v: &View, s: &Value| showing.get(text(s, "id")) == Some(&v.tab.window);
+    let named = |s: &Value, job: &String| background.jobs.get(text(s, "id")) == Some(job) || text(s, "id").starts_with(job);
+    let moved = |v: &View, s: &Value| !v.job.is_empty() && named(s, &v.job);
+    type Clue<'a> = &'a dyn Fn(&View, &Value) -> bool;
+    let clues: [Clue; 5] = [&before, &moved, &|v, s| v.sure && project(v, s), &project, &|v, s| v.sure && account(v, s)];
+    let mut found: HashMap<String, String> = HashMap::new();
+    for clue in clues {
+        let hits: Vec<(&str, &str)> = views
+            .iter()
+            .flat_map(|v| chats.iter().filter(|s| clue(v, s)).map(|s| (v.tab.window.as_str(), text(s, "id"))))
+            .collect();
+        for (window, chat) in &hits {
+            if hits.iter().filter(|h| h.0 == *window || h.1 == *chat).count() == 1 {
+                found.insert((*chat).to_owned(), (*window).to_owned());
+            }
+        }
+        views.retain(|v| !found.values().any(|w| *w == v.tab.window));
+        chats.retain(|s| !found.contains_key(text(s, "id")));
+    }
+    for s in sessions.iter_mut() {
+        if let Some(window) = found.get(text(s, "id")) {
+            s["window"] = json!(window);
+        }
+    }
+    *showing = found;
+}
+
+/// Whether a tab holds another chat in use, so closing the tab would end that one too.
+pub fn shares_window(chat: &Value, sessions: &[Value]) -> bool {
+    let window = text(chat, "window");
+    sessions.iter().any(|s| s["id"] != chat["id"] && text(s, "window") == window && text(s, "state") != "closed" && used(s))
 }
 
 pub fn load_jobs(at: f64) -> Vec<Value> {
@@ -998,13 +1176,52 @@ pub fn quiet(program: impl AsRef<std::ffi::OsStr>) -> Command {
     command
 }
 
-fn tool_path() -> Res<String> {
+/// Copies the tool to `to`, unless the same one is there. Windows won't overwrite a program that's running but does let it be
+/// renamed, so chats using the old one carry on undisturbed.
+pub fn install_tool(from: &Path, to: &Path) -> io::Result<()> {
+    static BUSY: Mutex<()> = Mutex::new(());
+    let _one_at_a_time = BUSY.lock();
+    let new = fs::read(from)?;
+    if fs::read(to).is_ok_and(|old| old == new) {
+        return Ok(());
+    }
+    const OLD: &str = "shiftover-tool-old-";
+    let folder = to.parent().unwrap_or(Path::new(""));
+    for entry in fs::read_dir(folder)?.flatten().filter(|e| e.file_name().to_string_lossy().starts_with(OLD)) {
+        let _ = fs::remove_file(entry.path()); // stays if it's still running
+    }
+    let id = unique();
+    let (fresh, old) = (folder.join(format!("shiftover-tool-new-{id}")), folder.join(format!("{OLD}{id}")));
+    fs::copy(from, &fresh)?;
+    let had_one = to.exists();
+    let swapped = if had_one { fs::rename(to, &old) } else { Ok(()) }.and_then(|()| {
+        fs::rename(&fresh, to).inspect_err(|_| {
+            if had_one {
+                let _ = fs::rename(&old, to);
+            }
+        })
+    });
+    let _ = fs::remove_file(if swapped.is_ok() { &old } else { &fresh });
+    swapped
+}
+
+/// Where chats find the tool. It's the same place for every version, so chats that are already open get updates too.
+pub fn tool_path() -> Res<String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let tool = exe.with_file_name(format!("shiftover-tool{}", std::env::consts::EXE_SUFFIX));
     if !tool.is_file() {
         return Err(format!("{} is missing. Unzip the whole Shiftover folder again.", tool.display()));
     }
-    let shown = tool.to_string_lossy().replace('\\', "/");
+    let shown = |p: &Path| p.to_string_lossy().replace('\\', "/");
+    let shared = data_dir().join(format!("shiftover-tool{}", std::env::consts::EXE_SUFFIX));
+    // The status line can't run a path with spaces, which a Windows user name can have.
+    if !shown(&shared).contains(' ') {
+        match install_tool(&tool, &shared) {
+            Ok(()) => return Ok(shown(&shared)),
+            Err(error) => log_error(&format!("couldn't update the shared tool: {error}")),
+        }
+    }
+    let shown = shown(&tool);
     if shown.contains(' ') {
         return Err("Move the Shiftover folder somewhere without spaces in its path, such as C:\\Shiftover.".into());
     }
@@ -1033,7 +1250,9 @@ fn write_launch_files(account: &str) -> Res<(PathBuf, PathBuf)> {
         settings["ultracode"] = json!(true);
         settings["enableWorkflows"] = json!(true); // off by default on Pro, and Ultracode needs it
     }
-    let mcp = json!({"mcpServers": {"shiftover": {"command": tool, "args": ["helpers", account], "alwaysLoad": true}}});
+    // Without a timeout of its own, Claude Code gives up on a helper that's quiet for half an hour. In milliseconds.
+    let mcp = json!({"mcpServers": {"shiftover": {"command": tool, "args": ["helpers", account], "alwaysLoad": true,
+                                                  "timeout": 86_400_000}}});
     let paths = (data_dir().join(format!("settings-{account}.json")), data_dir().join(format!("mcp-{account}.json")));
     write_json(&paths.0, &settings)?;
     write_json(&paths.1, &mcp)?;
@@ -1099,8 +1318,12 @@ pub fn claude_args(account: &Account, sheet: Option<&Path>) -> Res<Vec<String>> 
     Ok(args)
 }
 
-/// Reopens a saved chat where it left off.
-pub fn continue_args(account: &Account, chat: &history::Chat) -> Res<Vec<String>> {
+/// Reopens a saved chat where it left off. Claude Code won't resume one that's still running in its background, so that one is
+/// shown in the tab instead.
+pub fn continue_args(account: &Account, chat: &history::Chat, job: &str) -> Res<Vec<String>> {
+    if !job.is_empty() {
+        return Ok(vec![find_program("claude")?.to_string_lossy().into_owned(), "attach".into(), job.to_owned()]);
+    }
     let mut args = claude_args(account, None)?;
     args.extend(["--resume".into(), chat.path.to_string_lossy().into_owned()]);
     Ok(args)
@@ -1160,7 +1383,12 @@ pub struct Finished {
 }
 
 /// Runs a program with `input` on stdin. `tick` runs about every half second and returns false to stop the program.
-pub fn run_with_input(mut command: Command, input: &str, mut tick: impl FnMut() -> bool) -> io::Result<Finished> {
+pub fn run_with_input(command: Command, input: &str, mut tick: impl FnMut() -> bool) -> io::Result<Finished> {
+    run_watched(command, input, |_| tick())
+}
+
+/// The same, but `tick` also hears how many bytes the program has printed so far.
+pub fn run_watched(mut command: Command, input: &str, mut tick: impl FnMut(usize) -> bool) -> io::Result<Finished> {
     let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
     let (mut stdin, input) = (child.stdin.take(), input.to_owned());
     std::thread::spawn(move || stdin.take().map(|mut s| s.write_all(input.as_bytes())));
@@ -1199,7 +1427,8 @@ pub fn run_with_input(mut command: Command, input: &str, mut tick: impl FnMut() 
         }
         if last.elapsed() > Duration::from_millis(500) {
             last = Instant::now();
-            if !tick() {
+            let size = |o: &Option<Output>| o.as_ref().map_or(0, |(all, _)| all.lock().map_or(0, |all| all.len()));
+            if !tick(size(&out) + size(&err)) {
                 stop_tree(&mut child);
             }
         }
@@ -1392,6 +1621,17 @@ pub fn best_target<'a>(
         .min_by(|a, b| usage(&a.id).total_cmp(&usage(&b.id)))
 }
 
+/// Where **Hand over** sends a chat: another account if one has room, or else a new chat on the same one.
+pub fn handover_target<'a>(
+    config: &'a Config,
+    from: &str,
+    usage: &dyn Fn(&str) -> f64,
+    ready: &dyn Fn(&str) -> bool,
+) -> Option<&'a Account> {
+    let same = || config.accounts.iter().find(|a| a.id == from && usage(&a.id) < config.limit_at);
+    best_target(config, from, usage, ready).or_else(same)
+}
+
 /// The chat worth offering to move and where to, if an account is nearly out.
 pub fn limit_offer(
     config: &Config,
@@ -1400,7 +1640,9 @@ pub fn limit_offer(
     ready: &dyn Fn(&str) -> bool,
     skip: &dyn Fn(&str) -> bool,
 ) -> Option<(Value, Account)> {
-    let open: Vec<_> = sessions.iter().filter(|s| text(s, "state") != "closed").cloned().collect();
+    // Nobody is looking at a background copy, so it can't hide the chat that's on screen.
+    let on_screen = |s: &&Value| text(s, "state") != "closed" && s["unwatched"].as_bool() != Some(true);
+    let open: Vec<_> = sessions.iter().filter(on_screen).cloned().collect();
     config.accounts.iter().find_map(|account| {
         let session = latest_session(&account.id, &open)?;
         let nearly_out = usage(&account.id) >= config.limit_at || session["limit_hit"].as_bool() == Some(true);
@@ -1427,6 +1669,7 @@ pub fn fresh_due(
         .find(|s| {
             let quiet_for = at - num(s, "state_at");
             text(s, "state") == "idle"
+                && s["unwatched"].as_bool() != Some(true)
                 && !skip(text(s, "id"))
                 && s["limit_hit"].as_bool() != Some(true)
                 && num(s, "context") >= config.context_at
@@ -1457,17 +1700,23 @@ pub fn close_step(closing: &Closing, sessions: &[Value], even_if_busy: bool) -> 
     let (id, window) = (text(&closing.chat, "id"), text(&closing.chat, "window"));
     // Its file can be unreadable for a moment.
     let Some(old) = sessions.iter().find(|s| text(s, "id") == id) else { return Close::Wait };
-    let real = |p: &&Value| !p.as_str().unwrap_or("").starts_with("<task-notification");
+    let real = |p: &&Value| !automatic(p.as_str().unwrap_or(""));
     let last = |s: &Value| list(s, "prompts").iter().rev().find(real).cloned().unwrap_or_default();
     let typed_again = num(old, "asked") != num(&closing.chat, "asked") || last(old) != last(&closing.chat);
-    let shared = sessions.iter().any(|s| text(s, "id") != id && text(s, "window") == window && text(s, "state") != "closed");
-    if window.is_empty() || text(old, "window") != window || text(old, "state") == "closed" || typed_again || shared {
+    let shared = shares_window(&closing.chat, sessions);
+    if window.is_empty() || text(old, "state") == "closed" || typed_again || shared {
         return Close::Keep;
+    }
+    if text(old, "window") != window {
+        // It can be unclear for a moment which tab shows a background chat.
+        return if in_background(old) && text(old, "window").is_empty() { Close::Wait } else { Close::Keep };
     }
     let live = |s: &Value| text(s, "window") == closing.new_window && text(s, "state") != "closed";
     let started = sessions.iter().any(|s| live(s) && list(s, "prompts").iter().any(|p| real(&p)));
     // No count at all means Claude Code didn't say, so the window is left alone.
-    if started && text(old, "state") == "idle" && (even_if_busy || nothing_running(old)) { Close::Now } else { Close::Wait }
+    // A background chat's jobs don't belong to the tab, so they carry on without it.
+    let free = even_if_busy || in_background(old) || nothing_running(old);
+    if started && text(old, "state") == "idle" && free { Close::Now } else { Close::Wait }
 }
 
 /// Of these windows, the ones whose chats have ended or are sitting idle. The chat used last is never included.
@@ -1483,6 +1732,22 @@ pub fn unused_windows(windows: &[String], sessions: &[Value]) -> Vec<String> {
         chats.peek().is_some() && chats.all(spare)
     };
     windows.iter().filter(unused).cloned().collect()
+}
+
+/// Of these tabs, each with when it was last typed into, the ones nobody has used for this long. One is left alone while its
+/// chat works, waits for an answer, has jobs or reminders of its own, or was stopped by a limit.
+pub fn idle_tabs(tabs: &[(String, f64)], sessions: &[Value], hours: f64, at: f64) -> Vec<String> {
+    let quiet = |since: f64| at - since >= hours * 3600.0;
+    let spare = |s: &Value| {
+        let free = in_background(s) || !used(s) || nothing_running(s) && num(s, "crons") == 0.0;
+        text(s, "state") == "closed"
+            || text(s, "state") == "idle" && free && s["limit_hit"].as_bool() != Some(true) && quiet(num(s, "state_at"))
+    };
+    let unused = |(window, typed): &&(String, f64)| {
+        let mut chats = sessions.iter().filter(|s| text(s, "window") == window).peekable();
+        quiet(*typed) && chats.peek().is_some() && chats.all(spare)
+    };
+    tabs.iter().filter(unused).map(|t| t.0.clone()).collect()
 }
 
 /// Leaves out chats that have ended, and ones opened a while ago but never used. Projects still lists saved chats.

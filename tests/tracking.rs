@@ -107,6 +107,12 @@ fn switch_offer_and_automatic_fresh_chat() {
     let one_full = |id: &str| if id == "one" { 92.0 } else { 5.0 };
     assert_eq!(limit_offer(&config, &s, &one_full, &|_| true, &none).unwrap().1.id, "two");
     assert!(limit_offer(&config, &s, &one_full, &none, &none).is_none(), "nobody else is signed in");
+    let target = |usage: &dyn Fn(&str) -> f64, ready: &dyn Fn(&str) -> bool| {
+        handover_target(&config, "one", usage, ready).map(|a| a.id.clone())
+    };
+    assert_eq!(target(&low, &|_| true).as_deref(), Some("two"), "another account comes first");
+    assert_eq!(target(&low, &none).as_deref(), Some("one"), "the same account when no other is signed in");
+    assert_eq!(target(&|_| 95.0, &|_| true), None, "nobody has room");
     assert!(limit_offer(&config, &s, &low, &|_| true, &none).is_none());
     assert!(limit_offer(&config, &s, &|_| 95.0, &|_| true, &none).is_none());
 }
@@ -517,4 +523,306 @@ fn an_answer_survives_a_program_left_running() {
     command.args(["/c", "echo answer& start /b ping -n 12 127.0.0.1"]);
     let done = run_with_input(command, "", || true).unwrap();
     assert!(done.ok && done.out.contains("answer"));
+}
+
+#[test]
+fn a_tab_shows_its_newest_open_chat() {
+    let chat = |id: &str, state: &str, seen: f64| json!({"id": id, "window": "w", "state": state, "seen": seen});
+    let id = |all: &[Value]| chat_in_window(all, "w").map(|s| text(s, "id").to_owned());
+    assert_eq!(id(&[chat("ended", "closed", 9.0), chat("old", "idle", 2.0), chat("new", "idle", 5.0)]).unwrap(), "new");
+    assert_eq!(id(&[chat("a", "closed", 1.0), chat("b", "closed", 2.0)]).unwrap(), "b");
+    assert!(chat_in_window(&[chat("a", "idle", 1.0)], "other").is_none());
+}
+
+#[test]
+fn a_background_chat_closes_the_tab_showing_it() {
+    let tab = |window: &str, project: &str| Tab {
+        window: window.into(),
+        account: "one".into(),
+        project: project.into(),
+        job: String::new(),
+    };
+    // The tab's own chat is blank, and the one on screen names a tab from before a restart.
+    let blank = json!({"id": "blank", "account": "one", "window": "w1", "state": "idle", "prompts": [], "seen": 9.0});
+    let old = json!({"id": "old", "account": "one", "project": "/p", "window": "gone", "state": "idle", "prompts": ["go"],
+                     "background": ["npm test"], "seen": 5.0});
+    let new = json!({"id": "new", "account": "one", "window": "w2", "state": "working", "prompts": ["Continue"]});
+    let running = |watched: bool| Background { watched: [("old".to_owned(), watched)].into(), ..Background::default() };
+    let place = |watched: bool, tabs: &[Tab], extra: Option<Value>| {
+        let mut all = vec![blank.clone(), old.clone(), new.clone()];
+        all.extend(extra);
+        place_background_chats(&mut all, &running(watched), tabs, &mut Default::default());
+        all
+    };
+    let tabs = [tab("w1", "/p"), tab("w2", "/p")];
+    let all = place(true, &tabs, None);
+    assert_eq!(text(&all[1], "window"), "w1");
+    assert_eq!(text(chat_in_window(&all, "w1").unwrap(), "id"), "old");
+    let closing = Closing { chat: all[1].clone(), new_window: "w2".into() };
+    assert_eq!(close_step(&closing, &all, false), Close::Now, "its job runs on without the tab");
+    assert_eq!(close_step(&closing, &all[..2], false), Close::Wait, "the new chat hasn't started");
+    // Nothing is guessed when it isn't clear.
+    assert_eq!(text(&place(false, &tabs, None)[1], "window"), "", "nobody is looking at it");
+    assert_eq!(text(&place(true, &[tab("w1", "/other")], None)[1], "window"), "");
+    let second = json!({"id": "blank2", "account": "one", "window": "w3", "state": "idle", "prompts": []});
+    assert_eq!(text(&place(true, &[tab("w1", "/p"), tab("w3", "/p")], Some(second))[1], "window"), "");
+    let in_use = json!({"id": "mine", "account": "one", "window": "w1", "state": "idle", "prompts": ["hi"]});
+    assert_eq!(text(&place(true, &tabs, Some(in_use))[1], "window"), "", "that tab has its own chat");
+}
+
+#[test]
+fn a_chat_moved_to_the_background_is_handed_over_once_and_its_tab_closes() {
+    let tab = |window: &str, project: &str| Tab {
+        window: window.into(),
+        account: "one".into(),
+        project: project.into(),
+        job: String::new(),
+    };
+    let chat = |id: &str, window: &str, project: &str| {
+        json!({"id": id, "account": "one", "project": project, "window": window, "state": "idle", "prompts": ["go"],
+               "context": 70.0, "state_at": T, "seen": T})
+    };
+    let background = |watched: bool| Background {
+        watched: [("copy-1".to_owned(), watched)].into(),
+        parked: [("original".to_owned(), "copy".to_owned())].into(),
+        ..Background::default()
+    };
+    let config = Config { auto_fresh: true, ..Config::default() };
+    let due = |all: &[Value]| {
+        let found = fresh_due(&config, all, &|_| 5.0, &|_| false, T + 20.0);
+        found.map(|s| text(&s, "id").to_owned())
+    };
+    let mut showing = Default::default();
+    // The copy is on screen in the tab, so the original doesn't count, even with a blank tab beside it.
+    let blank = json!({"id": "blank", "account": "one", "project": "/p", "window": "w2", "state": "idle", "prompts": []});
+    let mut all = vec![chat("original", "w1", "/p"), chat("copy-1", "gone", "/p"), blank.clone()];
+    place_background_chats(&mut all, &background(true), &[tab("w1", "/p"), tab("w2", "/p")], &mut showing);
+    assert_eq!((text(&all[0], "state"), text(&all[1], "window")), ("closed", "w1"));
+    assert_eq!(due(&all).as_deref(), Some("copy-1"));
+    let closing = Closing { chat: all[1].clone(), new_window: "w2".into() };
+    // The match is remembered, and a message from another chat doesn't count as using the old one again.
+    let mut all = vec![chat("ended", "w1", "/p"), chat("copy-1", "gone", "/p"), chat("new", "w2", "/p")];
+    all[0]["state"] = json!("closed");
+    all[1]["prompts"] = json!(["go", "<cross-session-message from=\"x\">hi"]);
+    place_background_chats(&mut all, &background(true), &[tab("w1", "/other"), tab("w2", "/p")], &mut showing);
+    assert_eq!(close_step(&closing, &all, false), Close::Now);
+    // While it isn't clear which tab shows it, closing waits instead of giving up.
+    all[1]["window"] = Value::Null;
+    assert_eq!(close_step(&closing, &all, false), Close::Wait);
+    // The original was opened again and nobody is looking at the copy, so only the original is handed over.
+    let mut all = vec![chat("copy-1", "gone", "/p"), chat("original", "w3", "/p")];
+    let alone = Background { parked: Default::default(), ..background(false) };
+    place_background_chats(&mut all, &alone, &[tab("w3", "/p")], &mut showing);
+    assert_eq!(due(&all).as_deref(), Some("original"));
+    all[1]["state"] = json!("closed");
+    assert_eq!(due(&all), None);
+    // A tab can show a chat from another project.
+    let mut all = vec![chat("ended", "w4", "/q"), chat("copy-1", "gone", "/p")];
+    all[0]["state"] = json!("closed");
+    place_background_chats(&mut all, &background(true), &[tab("w4", "/q")], &mut Default::default());
+    assert_eq!(text(&all[1], "window"), "w4");
+    // A tab opened to show a background chat has no chat of its own. A tab beside it is still in use.
+    let mut all = vec![chat("mine", "w6", "/p"), chat("copy-1", "gone", "/p")];
+    let opened = Tab { job: "job-9".into(), ..tab("w5", "/p") };
+    let named = Background { jobs: [("copy-1".to_owned(), "job-9".to_owned())].into(), ..background(true) };
+    place_background_chats(&mut all, &named, &[tab("w6", "/p"), opened], &mut Default::default());
+    assert_eq!(text(&all[1], "window"), "w5");
+}
+
+#[test]
+fn a_message_from_another_chat_does_not_undo_a_handover() {
+    hook("cross", "crossa", "UserPromptSubmit", json!({"prompt": "go"}), T);
+    settle(&sessions("crossa")[0], Some(T + 1.0)).unwrap();
+    hook("cross", "crossa", "UserPromptSubmit", json!({"prompt": "<cross-session-message from=\"x\">hi"}), T + 2.0);
+    let chat = &sessions("crossa")[0];
+    assert_eq!((num(chat, "handed_over"), num(chat, "asked")), (T + 1.0, 1.0));
+}
+
+#[test]
+fn only_tabs_left_alone_for_long_enough_close() {
+    let chat = |id: &str, extra: Value| {
+        let mut chat = json!({"id": id, "window": id, "state": "idle", "prompts": ["go"], "background": [], "state_at": T});
+        chat.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        chat
+    };
+    let all = [
+        chat("idle", json!({})),
+        chat("blank", json!({"prompts": [], "background": null})),
+        chat("ended", json!({"state": "closed"})),
+        chat("typed", json!({})),
+        chat("recent", json!({"state_at": T + 7000.0})),
+        chat("working", json!({"state": "working"})),
+        chat("asking", json!({"state": "waiting"})),
+        chat("job", json!({"background": ["npm test"]})),
+        chat("reminder", json!({"crons": 1})),
+        chat("limit", json!({"limit_hit": true})),
+    ];
+    let mut tabs: Vec<_> = all.iter().map(|s| (text(s, "id").to_owned(), T)).collect();
+    tabs[3].1 = T + 7000.0;
+    tabs.push(("unknown".into(), T));
+    assert_eq!(idle_tabs(&tabs, &all, 2.0, T + 7200.0), ["idle", "blank", "ended"]);
+    assert!(idle_tabs(&tabs, &all, 2.0, T + 7100.0).is_empty());
+}
+
+#[test]
+fn watchers_and_finished_jobs_do_not_keep_a_tab_open() {
+    let jobs = json!([{"id": "1", "type": "monitor", "description": "live updates"},
+                      {"id": "2", "type": "shell", "command": "done", "status": "completed"}]);
+    hook("watch", "watcha", "Stop", json!({"background_tasks": jobs}), T);
+    assert_eq!(sessions("watcha")[0]["background"], json!([]));
+}
+
+#[test]
+fn chats_without_saved_pictures_use_their_log() {
+    let folder = std::env::temp_dir().join(format!("shiftover-log-{}", unique()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let path = |name: &str| folder.join(name).to_string_lossy().into_owned();
+    for name in ["read", "searched", "failed", "said", "later", "listed"] {
+        std::fs::write(path(&format!("{name}.png")), "x").unwrap();
+    }
+    let step = |id: &str, tool: &str, input: Value, answer: Value, failed: bool, at: &str| {
+        let ask = json!({"type": "assistant", "cwd": folder, "message": {"content": [
+            {"type": "tool_use", "id": id, "name": tool, "input": input}]}});
+        let reply = json!({"type": "user", "cwd": folder, "timestamp": at, "toolUseResult": answer, "message": {"content": [
+            {"type": "tool_result", "tool_use_id": id, "is_error": failed, "content": ""}]}});
+        format!("{ask}\n{reply}\n")
+    };
+    let long_after = "2099-01-01T00:00:00.000Z";
+    let mut log = [
+        step("1", "Read", json!({"file_path": path("read.png")}), json!({}), false, long_after),
+        step("2", "Glob", json!({"pattern": path("searched.png")}), json!({}), false, long_after),
+        step("3", "Read", json!({"file_path": path("failed.png")}), json!("Error"), true, long_after),
+        step("4", "Bash", json!({"command": "ls"}), json!({"stdout": "listed.png"}), false, long_after),
+        "not json\n".to_owned(),
+        format!(
+            "{}\n",
+            json!({"type": "assistant", "cwd": folder, "message": {"stop_reason": "end_turn",
+            "content": [{"type": "text", "text": "Saved `said.png`."}]}})
+        ),
+    ]
+    .concat();
+    let file = path("chat.jsonl");
+    std::fs::write(&file, &log).unwrap();
+    let chat = json!({"id": "log", "window": "w", "state": "idle", "seen": 1.0, "transcript": file});
+    let mut logs = pictures::Logs::default();
+    let mut look = |chat: &Value| {
+        let mut all = [chat.clone()];
+        logs.fill(&mut all);
+        all[0]["pictures"].clone()
+    };
+    assert_eq!(look(&chat), json!([path("read.png"), path("said.png")]));
+    // Only finished lines count, and new ones are added.
+    let more = step("5", "Write", json!({"file_path": path("later.png")}), json!({}), false, long_after);
+    log.push_str(&more[..more.len() - 5]);
+    std::fs::write(&file, &log).unwrap();
+    assert_eq!(look(&chat), json!([path("read.png"), path("said.png")]));
+    log.push_str(&more[more.len() - 5..]);
+    std::fs::write(&file, &log).unwrap();
+    let all = json!([path("read.png"), path("said.png"), path("later.png")]);
+    assert_eq!(look(&chat), all);
+    let mut saved = chat.clone();
+    saved["pictures"] = json!(["own.png"]);
+    assert_eq!(look(&saved), json!(["own.png"]), "what the hooks saved wins");
+    let mut closed = chat.clone();
+    closed["state"] = json!("closed");
+    assert_eq!(look(&closed), all);
+    closed["id"] = json!("never-open");
+    assert_eq!(look(&closed), Value::Null);
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+#[cfg(windows)]
+#[test]
+fn the_tool_is_replaced_while_an_old_one_runs() {
+    setup();
+    let folder = std::env::temp_dir().join(format!("shiftover-tool-{}", unique()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let (tool, update) = (folder.join("shiftover-tool.exe"), folder.join("update"));
+    install_tool(env!("CARGO_BIN_EXE_shiftover-tool").as_ref(), &tool).unwrap();
+    let mut running = quiet(&tool)
+        .args(["helpers", "x"])
+        .env("SHIFTOVER_HOME", data_dir())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    std::fs::write(&update, "newer").unwrap();
+    install_tool(&update, &tool).unwrap();
+    assert_eq!(std::fs::read(&tool).unwrap(), b"newer");
+    assert!(running.try_wait().unwrap().is_none(), "the chat using the old one isn't disturbed");
+    drop(running.stdin.take());
+    running.wait().unwrap();
+    std::fs::write(&update, "newest").unwrap();
+    install_tool(&update, &tool).unwrap();
+    assert_eq!(std::fs::read(&tool).unwrap(), b"newest");
+    assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 2, "old copies are cleared away");
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
+fn a_program_reports_how_much_it_printed() {
+    let mut command = quiet(if cfg!(windows) { "cmd" } else { "sh" });
+    command.args(if cfg!(windows) { ["/c", "echo hello& ping -n 3 127.0.0.1 >nul"] } else { ["-c", "echo hello; sleep 2"] });
+    let mut most = 0;
+    let done = run_watched(command, "", |printed| {
+        most = most.max(printed);
+        true
+    });
+    assert!(done.unwrap().ok && most >= 5);
+}
+
+#[test]
+fn a_terminal_can_open_in_any_saved_project() {
+    setup();
+    let mut config = Config::load();
+    config.project = r"C:\work\app".into();
+    config.projects = [r"C:\work\site\", r"c:\work\APP", r"D:\old\app"].map(String::from).to_vec();
+    let places = config.places();
+    let names: Vec<_> = places.iter().map(|p| p.0.as_str()).collect();
+    assert_eq!(names, ["app in work (default)", "site", "app in old"]);
+    assert_eq!(places[2].1, r"D:\old\app");
+    config.project.clear();
+    config.projects.clear();
+    assert!(config.places().is_empty());
+}
+
+#[test]
+fn background_chats_are_read_from_claude_codes_files() {
+    let dir = std::env::temp_dir().join(format!("shiftover-bg-{}", unique()));
+    std::fs::create_dir_all(dir.join("sessions")).unwrap();
+    let save = |name: &str, chat: Value| write_json(&dir.join("sessions").join(name), &chat).unwrap();
+    save("1.json", json!({"sessionId": "seen", "kind": "bg", "jobId": "ab12"}));
+    save("2.json", json!({"sessionId": "alone", "kind": "bg", "jobId": "--settings", "unwatched": true}));
+    save("3.json", json!({"sessionId": "moved", "kind": "interactive", "startedAt": 1, "parkedJobId": "ab12"}));
+    save("4.json", json!({"sessionId": "back", "kind": "interactive", "startedAt": 1, "parkedJobId": "cd34"}));
+    save("5.json", json!({"sessionId": "back", "kind": "interactive", "startedAt": 2}));
+    save("6.json", json!(["not a chat"]));
+    std::fs::write(dir.join("sessions").join("7.json"), "{").unwrap();
+    let found = background_chats(&[Account { id: "a".into(), name: "a".into(), dir: dir.to_string_lossy().into() }]);
+    assert_eq!((found.watched.get("seen"), found.watched.get("alone")), (Some(&true), Some(&false)));
+    assert_eq!(found.jobs, [("seen".to_owned(), "ab12".to_owned())].into());
+    assert_eq!(found.parked, [("moved".to_owned(), "ab12".to_owned())].into(), "one opened again since is in use");
+}
+
+#[test]
+fn garbled_bytes_do_not_end_a_log_or_the_helper_server() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let log = std::env::temp_dir().join(format!("shiftover-garbled-{}.jsonl", unique()));
+    let said = |words: &str| format!("{}\n", json!({"type": "user", "message": {"role": "user", "content": words}}));
+    std::fs::write(&log, [said("first").as_bytes(), b"\xff\xfe\n", said("last").as_bytes()].concat()).unwrap();
+    let mut chat = json!({"transcript": log});
+    history::add_words(&mut chat);
+    assert_eq!(chat["prompts"], json!(["first", "last"]));
+    let mut server = Command::new(env!("CARGO_BIN_EXE_shiftover-tool"))
+        .args(["helpers", "one"])
+        .env("SHIFTOVER_HOME", std::env::temp_dir().join(format!("shiftover-{}", unique())))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let ping = json!({"jsonrpc": "2.0", "id": 7, "method": "ping"});
+    server.stdin.take().unwrap().write_all(&[b"\xff\xfe\n", format!("{ping}\n").as_bytes()].concat()).unwrap();
+    let answer = server.wait_with_output().unwrap().stdout;
+    assert_eq!(serde_json::from_slice::<Value>(&answer).unwrap()["id"], 7);
 }

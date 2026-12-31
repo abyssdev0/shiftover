@@ -6,6 +6,8 @@ use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 const MAX_STEPS: usize = 30;
+/// A model whose tool calls fail this many times in a row is stopped.
+const MOST_FAILURES: usize = 8;
 const CONTEXT: u64 = 16_384;
 /// Rough character budget that keeps the conversation inside CONTEXT tokens, with room for the answer.
 const KEEP_CHARS: usize = 36_000;
@@ -309,7 +311,7 @@ pub fn run(
         if edit { "You may edit files, but only what the task needs." } else { "You can only read files, not change them." }
     );
     let mut messages = vec![json!({"role": "system", "content": rules}), json!({"role": "user", "content": task})];
-    let (mut tokens, mut with_tools) = (0, true);
+    let (mut tokens, mut with_tools, mut failures) = (0, true, 0);
     let ollama = api == "ollama";
     let address = format!("{url}{}", if ollama { "/api/chat" } else { "/v1/chat/completions" });
     for _ in 0..MAX_STEPS {
@@ -358,7 +360,14 @@ pub fn run(
             if !step(&doing(name, &args), tokens) {
                 return Err("Stopped.".into());
             }
-            let result = use_tool(&root, edit, name, &args).unwrap_or_else(|e| format!("Error: {e}"));
+            let result = use_tool(&root, edit, name, &args);
+            failures = if result.is_ok() { 0 } else { failures + 1 };
+            if let Err(error) = &result
+                && failures >= MOST_FAILURES
+            {
+                return Err(format!("it was stopped after {failures} failed steps in a row. The last one: {error}"));
+            }
+            let result = result.unwrap_or_else(|e| format!("Error: {e}"));
             messages.push(json!({"role": "tool", "content": result, "tool_name": name, "tool_call_id": call["id"]}));
         }
     }

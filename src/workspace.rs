@@ -57,17 +57,16 @@ impl App {
         }
         let mut active = self.selected.get(&key).cloned();
         let chat_in = |sessions: &[Value], window: Option<&String>| {
-            let here = |s: &&Value| text(s, "account") == id && window.is_none_or(|k| text(s, "window") == k);
-            sessions.iter().filter(here).find(|s| !helper && text(s, "state") != "closed").cloned()
+            let here = |s: &&Value| !helper && text(s, "account") == id && text(s, "state") != "closed";
+            match window {
+                Some(window) => chat_in_window(sessions, window).filter(here).cloned(),
+                None => sessions.iter().find(here).cloned(),
+            }
         };
         // Newest first, and without the ones in tabs that aren't showing.
         let pictures: Vec<PathBuf> = match active.as_ref().and_then(|k| self.windows.get_mut(k)) {
             Some(term) if helper => term.pictures(ui.ctx()),
-            Some(_) => self
-                .snap
-                .sessions
-                .iter()
-                .find(|s| Some(text(s, "window")) == active.as_deref())
+            Some(_) => chat_in_window(&self.snap.sessions, active.as_deref().unwrap_or_default())
                 .map(|s| list(s, "pictures").iter().filter_map(Value::as_str).map(PathBuf::from).collect())
                 .unwrap_or_default(),
             None => vec![],
@@ -83,15 +82,13 @@ impl App {
                 if button(ui, if self.details { "Terminal" } else { "Details" }, None) {
                     self.details = !self.details;
                 }
+                self.new_in(ui, "+ New in", helper, id);
                 if button(ui, "+ New", Some(accent)) {
-                    if let Some(a) = &account {
-                        self.open_account(a, None, &self.config.project.clone());
-                    }
-                    if let Some(h) = &bot {
-                        self.open_helper(h);
-                    }
+                    self.open_here(account.as_ref(), bot.as_ref());
                 }
-                self.project_button(ui);
+                if self.config.project.is_empty() {
+                    self.project_button(ui);
+                }
                 if !wide && !self.details && !pictures.is_empty() && button(ui, &format!("Pictures ({})", pictures.len()), None) {
                     self.gallery.open = Some((pictures.clone(), 0));
                 }
@@ -205,13 +202,9 @@ impl App {
                             ui.add_space(8.);
                             ui.horizontal_wrapped(|ui| {
                                 if button(ui, "Open terminal", Some(accent)) {
-                                    if let Some(a) = &account {
-                                        self.open_account(a, None, &self.config.project.clone());
-                                    }
-                                    if let Some(h) = &bot {
-                                        self.open_helper(h);
-                                    }
+                                    self.open_here(account.as_ref(), bot.as_ref());
                                 }
+                                self.new_in(ui, "Open in", helper, id);
                                 ui.label(plain(clip(&self.config.project, 64), 13., l.soft));
                             });
                             ui.add_space(8.);
@@ -267,10 +260,12 @@ impl App {
                         if let Some(a) = &account {
                             ui.horizontal_wrapped(|ui| {
                                 if button(ui, "Hand over", None) {
-                                    self.move_selected(a, session.as_ref(), false);
+                                    self.move_selected(session.as_ref());
                                 }
                                 if button(ui, "Fresh chat", None) {
-                                    self.move_selected(a, session.as_ref(), true);
+                                    let tab = active.as_ref().and_then(|k| self.windows.get(k));
+                                    let project = tab.map_or(&self.config.project, |t| &t.project).clone();
+                                    self.open_account(a, None, &project);
                                 }
                             });
                         }
@@ -310,6 +305,25 @@ impl App {
         });
     }
 
+    /// Opens a terminal in the default project.
+    fn open_here(&mut self, account: Option<&Account>, bot: Option<&Helper>) {
+        let project = self.config.project.clone();
+        if let Some(a) = account {
+            self.open_account(a, None, &project);
+        }
+        if let Some(h) = bot {
+            self.open_helper(h, &project);
+        }
+    }
+
+    /// A button that asks which project just this terminal should open in.
+    pub(super) fn new_in(&self, ui: &mut Ui, words: &str, helper: bool, id: &str) {
+        let l = look(ui);
+        let shape = egui::Button::new(bold(words, 13., l.ink)).fill(l.raised).corner_radius(10).min_size(vec2(0., 32.));
+        let (shown, _) = egui::containers::menu::MenuButton::from_button(shape).ui(ui, |ui| self.places(ui, helper, id));
+        shown.on_hover_text("Pick a project for this terminal only").on_hover_cursor(egui::CursorIcon::PointingHand);
+    }
+
     /// Says why a handed-over tab is still here, with a way to close it now.
     fn moved_line(&mut self, ui: &mut Ui, window: &str, chat: &Value) {
         let waiting = self.closing.iter().find(|c| text(&c.chat, "window") == window);
@@ -343,9 +357,9 @@ impl App {
         ui.add_space(3.);
     }
 
-    fn move_selected(&mut self, a: &Account, session: Option<&Value>, same: bool) {
+    fn move_selected(&mut self, session: Option<&Value>) {
         if let Some(s) = session {
-            self.request_handover(Some(s.clone()), same.then(|| a.clone()));
+            self.request_handover(Some(s.clone()), None);
         } else {
             self.fail("Wait for this session to report its first message, or choose a saved chat under Projects.");
         }

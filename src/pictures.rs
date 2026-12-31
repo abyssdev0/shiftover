@@ -1,5 +1,8 @@
 //! Finds pictures a chat made or looked at, from the paths it mentions.
-use serde_json::Value;
+use crate::{list, num, text};
+use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
+use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -10,6 +13,10 @@ const MOST: usize = 24;
 /// Each name can take a few looks at the disk, so a line naming thousands of files stops here.
 const LOOKS: usize = 300;
 const LONGEST_PATH: usize = 600;
+/// Pictures shown beside a chat. The newest is last.
+const SHOWN: usize = 12;
+/// How much of a chat's log is read at a time, so a long one can't hold up the window.
+const PART: u64 = 8 << 20;
 
 pub fn is_picture(path: &Path) -> bool {
     path.extension().is_some_and(|e| ENDINGS.iter().any(|known| e.eq_ignore_ascii_case(known)))
@@ -87,18 +94,133 @@ fn strings<'a>(value: &'a Value, each: &mut dyn FnMut(&'a str)) {
 }
 
 /// Pictures in what a tool was given or answered. A folder listing can name hundreds of old ones, so ones that are only in
-/// the answer count if they're new.
-pub fn from_tool(input: &Value, answer: &Value, folder: &Path) -> Vec<PathBuf> {
+/// the answer count if they were new `at` that moment.
+pub fn from_tool(input: &Value, answer: &Value, folder: &Path, at: SystemTime) -> Vec<PathBuf> {
     let (mut named, mut listed, mut looks) = (vec![], vec![], LOOKS);
     strings(input, &mut |s| named.extend(find_within(s, folder, &mut looks)));
     strings(answer, &mut |s| listed.extend(find_within(s, folder, &mut looks)));
-    listed.retain(|p| recent(p) && !named.contains(p));
+    listed.retain(|p| recent(p, at) && !named.contains(p));
     listed.extend(named);
     listed
 }
 
-pub fn recent(path: &Path) -> bool {
-    changed(path).is_some_and(|at| at.elapsed().is_ok_and(|age| age < Duration::from_secs(3600)))
+fn recent(path: &Path, at: SystemTime) -> bool {
+    changed(path).is_some_and(|changed| at.duration_since(changed).unwrap_or_default() < Duration::from_secs(3600))
+}
+
+/// Pictures in what a tool did, unless it only searches.
+pub fn from_step(tool: &str, input: &Value, answer: &Value, folder: &Path, at: SystemTime) -> Vec<PathBuf> {
+    if matches!(tool, "Grep" | "Glob") { vec![] } else { from_tool(input, answer, folder, at) }
+}
+
+/// Adds pictures to a chat's list. One seen again moves to the end.
+pub fn add(state: &mut Value, new: &[PathBuf]) {
+    if new.is_empty() {
+        return;
+    }
+    let new: Vec<_> = new.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+    let mut all: Vec<_> = list(state, "pictures").iter().filter_map(Value::as_str).map(str::to_owned).collect();
+    all.retain(|p| !new.contains(p));
+    all.extend(new);
+    state["pictures"] = json!(all[all.len().saturating_sub(SHOWN)..]);
+}
+
+/// The moment in a log line, such as 2026-12-31T04:02:28.221Z.
+fn moment(line: &Value) -> Option<SystemTime> {
+    let stamp = text(line, "timestamp");
+    let part = |from: usize, to: usize| stamp.get(from..to)?.parse::<u64>().ok();
+    let (year, month, day) = (part(0, 4)?, part(5, 7)?, part(8, 10)?);
+    // Counted from March, so a leap day comes last.
+    let (year, month) = if month > 2 { (year, month - 3) } else { (year.checked_sub(1)?, month + 9) };
+    let days = (year * 365 + year / 4 - year / 100 + year / 400 + (month * 153 + 2) / 5 + day).checked_sub(719_469)?;
+    SystemTime::UNIX_EPOCH
+        .checked_add(Duration::from_secs(days * 86_400 + part(11, 13)? * 3600 + part(14, 16)? * 60 + part(17, 19)?))
+}
+
+#[derive(Default)]
+struct Log {
+    read: u64,
+    /// Tools that have started but not answered yet.
+    asked: HashMap<String, (String, Value)>,
+    found: Value,
+}
+
+impl Log {
+    fn read_on(&mut self, path: &Path) -> std::io::Result<()> {
+        let size = std::fs::metadata(path)?.len();
+        if size < self.read {
+            *self = Self::default();
+        }
+        if size == self.read {
+            return Ok(());
+        }
+        let mut file = std::fs::File::open(path)?;
+        file.seek(SeekFrom::Start(self.read))?;
+        let (mut file, mut raw, stop) = (BufReader::new(file), vec![], self.read + PART);
+        while self.read < stop {
+            raw.clear();
+            let n = file.read_until(b'\n', &mut raw)?;
+            if !raw.ends_with(b"\n") {
+                break; // still being written
+            }
+            self.read += n as u64;
+            if let Ok(line) = serde_json::from_slice(&raw) {
+                self.take(&line);
+            }
+        }
+        Ok(())
+    }
+
+    /// Follows the same rules as the hooks: tools that worked, and what Claude said at the end of a turn.
+    fn take(&mut self, line: &Value) {
+        let (folder, at) = (Path::new(text(line, "cwd")), moment(line).unwrap_or_else(SystemTime::now));
+        let message = &line["message"];
+        for part in list(message, "content") {
+            let new = match (text(line, "type"), text(part, "type")) {
+                ("assistant", "tool_use") => {
+                    self.asked.insert(text(part, "id").into(), (text(part, "name").into(), part["input"].clone()));
+                    continue;
+                }
+                ("assistant", "text") if text(message, "stop_reason") == "end_turn" => {
+                    from_tool(&Value::Null, &part["text"], folder, at)
+                }
+                ("user", "tool_result") => {
+                    let Some((tool, input)) = self.asked.remove(text(part, "tool_use_id")) else { continue };
+                    if part["is_error"].as_bool() == Some(true) {
+                        continue;
+                    }
+                    let answer = if line["toolUseResult"].is_null() { &part["content"] } else { &line["toolUseResult"] };
+                    from_step(&tool, &input, answer, folder, at)
+                }
+                _ => continue,
+            };
+            add(&mut self.found, &new);
+        }
+    }
+}
+
+/// Reads pictures from the chat's own log when its hooks never saved any, as in chats opened by an older version.
+#[derive(Default)]
+pub struct Logs(HashMap<String, Log>);
+
+impl Logs {
+    pub fn fill(&mut self, sessions: &mut [Value]) {
+        let ids: HashSet<_> = sessions.iter().map(|s| text(s, "id")).collect();
+        self.0.retain(|id, _| ids.contains(id.as_str()));
+        for session in sessions.iter_mut().filter(|s| s["pictures"].is_null() && num(s, "seen") > 0.0) {
+            let (id, path) = (text(session, "id").to_owned(), text(session, "transcript").to_owned());
+            // Only chats in a tab show pictures. A closed one keeps what was found while it was open.
+            let open = !text(session, "window").is_empty() && text(session, "state") != "closed";
+            if path.is_empty() || crate::on_network(&path) || !(open || self.0.contains_key(&id)) {
+                continue;
+            }
+            let log = self.0.entry(id).or_default();
+            let _ = log.read_on(Path::new(&path)); // tried again next time
+            if !log.found["pictures"].is_null() {
+                session["pictures"] = log.found["pictures"].clone();
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -135,8 +257,21 @@ mod tests {
         }
         let old = std::fs::File::options().write(true).open(&a).unwrap();
         old.set_modified(SystemTime::now() - Duration::from_secs(9000)).unwrap();
-        assert_eq!(from_tool(&json!({"command": "ls"}), &json!({"stdout": "a.png\nout dir/b é.JPG"}), &folder), [b]);
-        assert_eq!(from_tool(&json!({"file_path": full}), &json!([]), &folder), [a]);
+        assert_eq!(
+            from_tool(&json!({"command": "ls"}), &json!({"stdout": "a.png\nout dir/b é.JPG"}), &folder, SystemTime::now()),
+            [b]
+        );
+        assert_eq!(from_tool(&json!({"file_path": full}), &json!([]), &folder, SystemTime::now()), [a]);
         std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn reads_the_time_in_a_log() {
+        let seconds =
+            |stamp: &str| Some(moment(&json!({"timestamp": stamp}))?.duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs());
+        assert_eq!(seconds("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(seconds("2024-02-29T12:00:00.000Z"), Some(1_709_208_000));
+        assert_eq!(seconds("2026-12-31T04:02:28.221Z"), Some(1_798_689_748));
+        assert_eq!(seconds("soon"), None);
     }
 }

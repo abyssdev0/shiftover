@@ -9,6 +9,8 @@ use std::time::Instant;
 /// Tabs being closed. The app waits for these when it quits, so nothing is left running.
 static CLOSING: Mutex<Vec<JoinHandle<()>>> = Mutex::new(vec![]);
 type Spot = (u16, u16);
+/// Ctrl+X Ctrl+S, Claude Code's own shortcut for sending waiting messages and the draft right away.
+const SEND_NOW: &[u8] = b"\x18\x13";
 
 pub struct Terminal {
     pub number: usize,
@@ -31,6 +33,10 @@ pub struct Terminal {
     size: (u16, u16),
     scroll: f32,
     pub exited: Option<String>,
+    /// When it was last typed into, or opened.
+    pub used: std::cell::Cell<Instant>,
+    /// The background chat it was opened to show, if any.
+    pub job: String,
 }
 
 fn size(rows: u16, cols: u16) -> PtySize {
@@ -68,7 +74,10 @@ impl Terminal {
         env: Option<(&str, &str)>,
     ) -> Res<(String, Self)> {
         if !std::path::Path::new(project).is_dir() {
-            return Err("Choose a project folder first.".into());
+            return Err(match project {
+                "" => "Choose a project folder first.".into(),
+                gone => format!("This folder can't be found: {gone}"),
+            });
         }
         let id = unique();
         let pair = native_pty_system().openpty(size(32, 100)).map_err(|e| e.to_string())?;
@@ -138,6 +147,8 @@ impl Terminal {
                 size: (32, 100),
                 scroll: 0.,
                 exited: None,
+                used: Instant::now().into(),
+                job: String::new(),
             },
         ))
     }
@@ -198,6 +209,7 @@ impl Terminal {
         if let Ok(mut p) = self.screen.lock() {
             p.screen_mut().set_scrollback(0);
         }
+        self.used.set(Instant::now());
         let _ = self.input.send(bytes);
     }
     fn paste(&self, s: &str) {
@@ -258,6 +270,9 @@ impl Terminal {
             self.focus = false;
         }
         let focused = interactive && response.has_focus();
+        if interactive && self.exited.is_none() && !self.helper && response.double_clicked() {
+            self.send(SEND_NOW.to_vec());
+        }
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 12., l.card);
         painter.rect_stroke(rect, 12., Stroke::new(1., if focused { accent } else { l.line }), egui::StrokeKind::Inside);

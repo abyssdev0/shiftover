@@ -7,7 +7,7 @@ fn main() {
         let chat = chats.last().unwrap();
         let account = config.accounts.iter().find(|a| a.id == chat.account).unwrap();
         println!("{}\n{}\n{}", chat.title, chat.project, make_handover(account, &chat.session(), 10.0).unwrap().0.display());
-        return println!("{}", continue_args(account, chat).unwrap().join("\n"));
+        return println!("{}", continue_args(account, chat, "").unwrap().join("\n"));
     }
     if std::env::args().nth(1).as_deref() == Some("handover") {
         let sessions = load_sessions(1e6, now());

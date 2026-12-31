@@ -166,3 +166,21 @@ fn windows_line_endings_are_kept_and_network_paths_refused() {
     assert_eq!(std::fs::read_to_string(app.join("win.txt")).unwrap(), "1\r\n2\r\nthree");
     assert!(seen.lock().unwrap().last().unwrap().to_string().contains("That path isn't allowed."));
 }
+
+#[test]
+fn a_model_that_keeps_failing_is_stopped() {
+    let app = project();
+    let bad = || call("read_file", json!({"path": "missing.txt"}));
+    let run = |answers: Vec<(u16, Value)>| {
+        let (address, _) = server("/api/tags", answers);
+        local::run(&format!("http://{address}"), "ollama", "qwen", false, &app, "t", &|_, _| true)
+    };
+    let error = run((0..8).map(|_| bad()).collect()).err().unwrap();
+    assert!(error.contains("stopped after 8 failed steps in a row"), "{error}");
+    // One that works in between starts the count again.
+    let mut answers: Vec<_> = (0..7).map(|_| bad()).collect();
+    answers.push(call("read_file", json!({"path": "login.js"})));
+    answers.extend((0..7).map(|_| bad()));
+    answers.push(say("ok"));
+    assert_eq!(run(answers).unwrap().text, "ok");
+}

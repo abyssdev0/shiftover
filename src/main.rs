@@ -261,6 +261,7 @@ struct Snapshot {
     codex: Usage,
     /// Chats that carry on somewhere else now.
     moved: HashSet<String>,
+    background: Background,
 }
 
 #[derive(Clone)]
@@ -288,6 +289,8 @@ enum Event {
     Plan(String, (String, String)),
     Handover(Res<(PathBuf, bool)>, Value, Account),
     Folder(String),
+    /// Opens a terminal in a folder without changing the default: whether it's a helper, its id and the folder.
+    OpenIn(bool, String, String),
     Chats(Vec<Chat>),
     Servers(Res<Vec<local::Server>>),
     Models(String, Res<Vec<String>>),
@@ -314,6 +317,8 @@ struct App {
     quitting: bool,
     ctx: egui::Context,
     closing: Vec<Closing>,
+    /// Which tab shows each background chat.
+    showing: HashMap<String, String>,
     gallery: gallery::Gallery,
     /// Whether each helper's program is installed, and when that was checked.
     installed: HashMap<String, (bool, f64)>,
@@ -349,15 +354,20 @@ impl App {
         let config = Config::load();
         use_theme(ctx, &config.theme);
         tidy();
+        // Chats that are already open use this copy, so an update reaches them now.
+        if let Err(error) = tool_path() {
+            log_error(&error);
+        }
         let shared = Arc::new(Mutex::new(None));
         let (writer, waker) = (shared.clone(), ctx.clone());
         std::thread::spawn(move || {
-            let (mut codex, mut codex_at) = (Usage::default(), 0.0);
+            let (mut codex, mut codex_at, mut logs) = (Usage::default(), 0.0, pictures::Logs::default());
             loop {
                 let at = now();
                 let mut sessions = load_sessions(31.0 * 86_400.0, at);
                 let moved = handed_over(&sessions);
                 sessions.retain(|s| at - num(s, "seen") < 8.0 * 86_400.0);
+                logs.fill(&mut sessions);
                 let config = Config::load();
                 // Its logs are big, and the numbers in them only change after a reply.
                 if at - codex_at > 30.0 && config.helpers.iter().any(|h| h.kind == "codex") {
@@ -369,6 +379,7 @@ impl App {
                     jobs: load_jobs(at),
                     codex,
                     moved,
+                    background: background_chats(&config.accounts),
                     sessions: sessions.into_iter().filter(|s| at - num(s, "seen") < 86_400.0).collect(),
                 };
                 if let Ok(mut shared) = writer.lock() {
@@ -404,6 +415,7 @@ impl App {
             quitting: false,
             ctx: ctx.clone(),
             closing: vec![],
+            showing: HashMap::new(),
             gallery: gallery::Gallery::new(ctx),
             installed: HashMap::new(),
             choosing: false,
@@ -517,6 +529,9 @@ impl App {
     fn close_old_windows(&mut self) {
         for closing in std::mem::take(&mut self.closing) {
             let window = text(&closing.chat, "window").to_owned();
+            if !self.windows.contains_key(&window) {
+                continue;
+            }
             match close_step(&closing, &self.snap.sessions, self.config.close_busy) {
                 Close::Wait => self.closing.push(closing),
                 Close::Keep => {
@@ -532,6 +547,40 @@ impl App {
                 }
             }
         }
+    }
+
+    /// Closes Claude tabs nobody has used for a while, apart from the one on screen.
+    fn close_idle_tabs(&mut self) {
+        if !self.config.close_idle {
+            return;
+        }
+        let shown = match &self.view {
+            View::Account(id) => self.selected.get(&(false, id.clone())),
+            _ => None,
+        };
+        let busy = |id: &String| self.closing.iter().any(|c| c.new_window == *id || text(&c.chat, "window") == id);
+        let mut tabs = vec![];
+        let mut unused = vec![];
+        for (id, tab) in self.windows.iter().filter(|(id, t)| !t.helper && Some(*id) != shown && !busy(id)) {
+            let quiet = tab.used.get().elapsed().as_secs_f64();
+            if tab.exited.is_none() {
+                tabs.push((id.clone(), now() - quiet));
+            } else if quiet >= self.config.idle_hours * 3600.0 {
+                unused.push(id.clone());
+            }
+        }
+        unused.extend(idle_tabs(&tabs, &self.snap.sessions, self.config.idle_hours, now()));
+        let closed = unused.iter().filter(|w| self.close_window(w)).count();
+        if closed > 0 {
+            let tabs = if closed == 1 { "tab" } else { "tabs" };
+            self.note = format!("Closed {closed} {tabs} you hadn't used for a while. The chats are saved under Projects.");
+        }
+    }
+
+    /// Whether a chat is on show in a tab that's still running.
+    fn in_tab(&self, id: &str) -> bool {
+        let chat = self.snap.sessions.iter().find(|s| text(s, "id") == id);
+        chat.and_then(|s| self.windows.get(text(s, "window"))).is_some_and(|t| t.exited.is_none())
     }
 
     fn close_window(&mut self, window: &str) -> bool {
@@ -557,7 +606,8 @@ impl App {
 
     /// A chat whose window was closed can't report it, so it's noted here.
     fn end_chats(&self, window: &str) {
-        for chat in self.snap.sessions.iter().filter(|s| text(s, "window") == window && text(s, "state") != "closed") {
+        let open = |s: &&Value| text(s, "state") != "closed" || s["parked"].as_bool() == Some(true);
+        for chat in self.snap.sessions.iter().filter(|s| text(s, "window") == window).filter(open) {
             self.end_chat(chat);
         }
     }
@@ -565,9 +615,7 @@ impl App {
     /// Closes an idle chat's window if it was opened from here. Otherwise it only leaves the list, until it's used again.
     fn close_chat(&mut self, chat: &Value) {
         let window = text(chat, "window");
-        let others = |s: &&Value| s["id"] != chat["id"] && text(s, "window") == window && text(s, "state") != "closed";
-        let shared = self.snap.sessions.iter().any(|s| others(&s));
-        if !shared && self.close_window(window) {
+        if !shares_window(chat, &self.snap.sessions) && self.close_window(window) {
             self.note = "Window closed. The chat is still saved under Projects.".into();
             return;
         }
@@ -586,7 +634,7 @@ impl App {
         unused_windows(&self.windows.keys().cloned().collect::<Vec<_>>(), &self.snap.sessions)
     }
 
-    fn open_helper(&mut self, helper: &Helper) {
+    fn open_helper(&mut self, helper: &Helper, project: &str) {
         let mut env = None;
         let args = match helper.kind.as_str() {
             "local" | "custom" => std::env::current_exe().map_err(|e| e.to_string()).map(|p| {
@@ -606,8 +654,7 @@ impl App {
                 })
             }
         };
-        let project = self.config.project.clone();
-        if let Err(error) = args.and_then(|args| self.launch(&args, &project, &helper.id, None, env)) {
+        if let Err(error) = args.and_then(|args| self.launch(&args, project, &helper.id, None, env)) {
             self.fail(error);
         }
     }
@@ -626,7 +673,7 @@ impl App {
         self.chats.iter().flatten().filter(|c| !self.snap.moved.contains(&c.id))
     }
 
-    /// `target` None means the other account with the most room left.
+    /// `target` None means the other account with the most room left, or the same one if no other has any.
     fn request_handover(&mut self, session: Option<Value>, target: Option<Account>) {
         if self.busy {
             return;
@@ -636,9 +683,17 @@ impl App {
         };
         let target = target.or_else(|| {
             let (used, ready) = (|id: &str| self.used(id), |id: &str| self.signed_in(id));
-            best_target(&self.config, text(&session, "account"), &used, &ready).cloned()
+            handover_target(&self.config, text(&session, "account"), &used, &ready).cloned()
         });
-        let Some(target) = target else { return self.fail("No other signed-in account has room left. Add or open one first.") };
+        let Some(target) = target else { return self.fail("No signed-in account has room left. Add or open one first.") };
+        if num(&session, "handed_over") > 0.0 {
+            return self.ask(
+                "You already handed this chat over",
+                "Its work carries on in a new chat. Doing it again opens a second one for the same work.".into(),
+                "Hand over again",
+                Action::Handover(session, target),
+            );
+        }
         if matches!(text(&session, "state"), "working" | "waiting") {
             return self.ask(
                 "That chat is still working",
@@ -668,6 +723,25 @@ impl App {
         self.save();
     }
 
+    /// Opens one terminal in a folder. The default project stays as it is, unless there isn't one yet.
+    fn open_in(&mut self, helper: bool, id: &str, folder: &str) {
+        if self.config.project.is_empty() {
+            self.config.project = folder.to_owned();
+        }
+        self.config.save_project(folder);
+        self.save();
+        let dash = matches!(self.view, View::Dash);
+        if let Some(account) = self.config.accounts.iter().find(|a| !helper && a.id == id).cloned() {
+            self.open_account(&account, None, folder);
+        }
+        if let Some(bot) = self.config.helpers.iter().find(|h| helper && h.id == id).cloned() {
+            self.open_helper(&bot, folder);
+        }
+        if dash {
+            self.view = View::Dash;
+        }
+    }
+
     /// Everything known about a saved chat, including live details if it was opened from here.
     fn session_of(&self, chat: &Chat) -> Value {
         self.snap.sessions.iter().find(|s| text(s, "id") == chat.id).cloned().unwrap_or_else(|| chat.session())
@@ -679,7 +753,26 @@ impl App {
         chats
     }
 
+    /// Goes to the tab a chat is already on show in.
+    fn show_tab(&mut self, id: &str) {
+        let chat = self.snap.sessions.iter().find(|s| text(s, "id") == id);
+        let Some(window) = chat.map(|s| text(s, "window").to_owned()) else { return };
+        let Some(owner) = self.windows.get(&window).map(|t| t.owner.clone()) else { return };
+        self.view = View::Account(owner.clone());
+        self.details = false;
+        self.reveal_tab = Some(window.clone());
+        self.selected.insert((false, owner), window);
+    }
+
     fn continue_chat(&mut self, chat: &Chat) {
+        let live = |s: &Value| text(s, "id") == chat.id && text(s, "state") != "closed";
+        if self.in_tab(&chat.id) && self.snap.sessions.iter().any(live) {
+            return self.show_tab(&chat.id);
+        }
+        // Two tabs can safely show the same background chat.
+        if self.job_of(chat).is_some() {
+            return self.reopen(chat);
+        }
         let live = self
             .snap
             .sessions
@@ -696,24 +789,34 @@ impl App {
         self.reopen(chat);
     }
 
+    /// What Claude Code's background service calls a chat it's running now.
+    fn job_of(&self, chat: &Chat) -> Option<String> {
+        background_chats(&self.config.accounts).jobs.remove(&chat.id).filter(|job| !job.is_empty())
+    }
+
     fn reopen(&mut self, chat: &Chat) {
         let Some(account) = self.config.accounts.iter().find(|a| a.id == chat.account).cloned() else { return };
         let session = chat.session();
-        let result = continue_args(&account, chat)
+        let job = self.job_of(chat).unwrap_or_default();
+        let result = continue_args(&account, chat, &job)
             .and_then(|args| self.launch(&args, text(&session, "project"), &account.id, Some(&account), None));
         match result {
-            Ok(_) => (),
+            Ok(window) => {
+                if let Some(tab) = self.windows.get_mut(&window) {
+                    tab.job = job;
+                }
+            }
             Err(error) => self.fail(error),
         }
     }
 
-    /// Moves a saved chat after naming it, because it's not always the one on screen. No target means another account.
-    fn move_chat(&mut self, chat: &Chat, target: Option<Account>) {
-        let target = target.or_else(|| {
+    /// Moves a saved chat after naming it, because it's not always the one on screen.
+    fn move_chat(&mut self, chat: &Chat) {
+        let target = {
             let (used, ready) = (|id: &str| self.used(id), |id: &str| self.signed_in(id));
-            best_target(&self.config, &chat.account, &used, &ready).cloned()
-        });
-        let Some(target) = target else { return self.fail("No other signed-in account has room left. Add or open one first.") };
+            handover_target(&self.config, &chat.account, &used, &ready).cloned()
+        };
+        let Some(target) = target else { return self.fail("No signed-in account has room left. Add or open one first.") };
         let body = format!(
             "\"{}\"\n\n{} writes a short handover sheet, then a new chat starts on {}. Close the old chat first if it's still open.",
             chat.title,
@@ -723,19 +826,14 @@ impl App {
         self.ask("Start a new chat from this one?", body, "Start", Action::Handover(self.session_of(chat), target));
     }
 
-    fn move_latest(&mut self, account: &Account, same: bool) {
+    fn move_latest(&mut self, account: &Account) {
         let chat = self.open_chats().find(|c| c.account == account.id && same_folder(&c.project, &self.config.project));
-        let target = same.then(|| account.clone());
         if let Some(chat) = chat.cloned() {
-            return self.move_chat(&chat, target);
+            return self.move_chat(&chat);
         }
         let latest = latest_session(&account.id, &self.snap.sessions).filter(|s| num(s, "handed_over") == 0.0);
         match latest.cloned() {
-            Some(session) => self.request_handover(Some(session), target),
-            None if same => {
-                let project = self.config.project.clone();
-                self.open_account(account, None, &project);
-            }
+            Some(session) => self.request_handover(Some(session), None),
             None => {
                 self.view = View::Projects;
                 self.fail(format!(
@@ -804,6 +902,16 @@ impl App {
     fn update(&mut self, ctx: &egui::Context) {
         if let Some(fresh) = self.shared.lock().ok().and_then(|mut shared| shared.take()) {
             self.snap = fresh;
+            let open = self.windows.iter().filter(|(_, t)| !t.helper && t.exited.is_none());
+            let tabs: Vec<_> = open
+                .map(|(id, t)| Tab {
+                    window: id.clone(),
+                    account: t.owner.clone(),
+                    project: t.project.clone(),
+                    job: t.job.clone(),
+                })
+                .collect();
+            place_background_chats(&mut self.snap.sessions, &self.snap.background, &tabs, &mut self.showing);
         }
         self.gallery.update(ctx);
         self.notice_closed_windows();
@@ -816,6 +924,7 @@ impl App {
                     self.plans.insert(id, plan);
                 }
                 Event::Folder(folder) => self.choose(&folder),
+                Event::OpenIn(helper, id, folder) => self.open_in(helper, &id, &folder),
                 Event::Chats(chats) => self.chats = Some(chats),
                 Event::Models(id, found) => {
                     self.models.insert(id, found);
@@ -878,6 +987,7 @@ impl App {
             }
         }
         self.close_old_windows();
+        self.close_idle_tabs();
         if self.note != self.note_shown.0 {
             self.note_shown = (self.note.clone(), now());
         } else if now() - self.note_shown.1 > 15.0 {
@@ -923,7 +1033,13 @@ impl App {
             }
         }
         if !self.busy && self.dialog.is_none() && self.offer().is_none() {
-            let due = fresh_due(&self.config, &self.snap.sessions, &|id| self.used(id), &|id| self.handled.contains(id), now());
+            let due = fresh_due(
+                &self.config,
+                &self.snap.sessions,
+                &|id| self.used(id),
+                &|id| self.handled.contains(id) || !self.in_tab(id),
+                now(),
+            );
             if let Some(session) = due {
                 let same = self.config.accounts.iter().find(|a| a.id == text(&session, "account")).cloned();
                 self.request_handover(Some(session), same);
@@ -1133,37 +1249,59 @@ impl App {
 
     fn project_button(&mut self, ui: &mut Ui) {
         let folder = PathBuf::from(&self.config.project).file_name().map(|f| f.to_string_lossy().into_owned());
-        let label = folder.map_or("Choose project".into(), |f| format!("Project: {}", clip(&f, 17)));
+        let label = folder.map_or("Choose project".into(), |f| format!("Default: {}", clip(&f, 17)));
         if button(ui, &label, None) {
-            let (send, start, ctx) = (self.send.clone(), self.config.project.clone(), ui.ctx().clone());
-            std::thread::spawn(move || {
-                let mut picker = rfd::FileDialog::new();
-                if !start.is_empty() {
-                    picker = picker.set_directory(start);
-                }
-                if let Some(folder) = picker.pick_folder() {
-                    let _ = send.send(Event::Folder(folder.to_string_lossy().into_owned()));
-                    ctx.request_repaint();
-                }
-            });
+            self.pick_folder(ui.ctx(), Event::Folder);
         }
     }
+
+    fn pick_folder(&self, ctx: &egui::Context, event: impl FnOnce(String) -> Event + Send + 'static) {
+        let (send, start, ctx) = (self.send.clone(), self.config.project.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let mut picker = rfd::FileDialog::new();
+            if !start.is_empty() {
+                picker = picker.set_directory(start);
+            }
+            if let Some(folder) = picker.pick_folder() {
+                let _ = send.send(event(folder.to_string_lossy().into_owned()));
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    /// The projects one new terminal can open in, for a menu.
+    fn places(&self, ui: &mut Ui, helper: bool, id: &str) {
+        ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+            for (name, folder) in self.config.places() {
+                if ui.button(clip(&name, 44)).on_hover_text(&folder).clicked() {
+                    let _ = self.send.send(Event::OpenIn(helper, id.to_owned(), folder));
+                    ui.ctx().request_repaint();
+                    ui.close();
+                }
+            }
+        });
+        ui.separator();
+        if ui.button("Another folder").clicked() {
+            let id = id.to_owned();
+            self.pick_folder(ui.ctx(), move |folder| Event::OpenIn(helper, id, folder));
+            ui.close();
+        }
+    }
+
     fn account_buttons(&mut self, ui: &mut Ui, account: &Account) {
         ui.horizontal(|ui| {
-            let tight = ui.available_width() < 250.0;
-            ui.spacing_mut().item_spacing.x = if tight { 4.0 } else { 6.0 };
-            if tight {
-                ui.spacing_mut().button_padding.x = 6.0;
+            let room = ui.available_width();
+            ui.spacing_mut().item_spacing.x = if room < 285.0 { 4.0 } else { 6.0 };
+            if room < 285.0 {
+                ui.spacing_mut().button_padding.x = if room < 230.0 { 4.0 } else { 6.0 };
             }
-            if button(ui, "Open", Some(self.colour(&account.id))) {
+            if button(ui, "Fresh chat", Some(self.colour(&account.id))) {
                 let project = self.config.project.clone();
                 self.open_account(account, None, &project);
             }
+            self.new_in(ui, "Open in", false, &account.id);
             if button(ui, "Hand over", None) {
-                self.move_latest(account, false);
-            }
-            if button(ui, "Fresh chat", None) {
-                self.move_latest(account, true);
+                self.move_latest(account);
             }
         });
     }
@@ -1345,11 +1483,10 @@ impl App {
                     // The buttons go in first, so a long name can't push them off the card.
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if button(ui, "Hand over", None) {
-                            self.move_chat(chat, None);
+                            self.move_chat(chat);
                         }
                         if button(ui, "Fresh chat", None) {
-                            let same = self.config.accounts.iter().find(|a| a.id == chat.account).cloned();
-                            self.move_chat(chat, same);
+                            self.open_in(false, &chat.account, &chat.project);
                         }
                         if button(ui, "Continue", Some(accent())) {
                             self.continue_chat(chat);
@@ -1445,8 +1582,7 @@ impl App {
             ui.horizontal_wrapped(|ui| {
                 for account in self.config.accounts.clone() {
                     if button(ui, &format!("New chat on {}", account.name), Some(self.colour(&account.id))) {
-                        self.choose(folder);
-                        self.open_account(&account, None, folder);
+                        self.open_in(false, &account.id, folder);
                     }
                 }
                 if !saved && button(ui, "Save project", None) {
@@ -1613,7 +1749,8 @@ impl App {
                             self.models_at = 0.0;
                         }
                     } else if button(ui, "Open", Some(accent())) {
-                        self.open_helper(&helper);
+                        let project = self.config.project.clone();
+                        self.open_helper(&helper, &project);
                     }
                     ui.add_space(8.0);
                     if toggle(ui, &mut helper.edit, "Can edit files") {
@@ -1906,8 +2043,8 @@ impl App {
                     .changed();
             });
             ui.horizontal(|ui| {
-                changed |= toggle(ui, &mut self.config.auto_fresh, "Automatic fresh chat");
-                ui.label(plain("Automatic fresh chat on the same account, once a chat is", 14.0, look.ink));
+                changed |= toggle(ui, &mut self.config.auto_fresh, "Automatic handover on the same account");
+                ui.label(plain("Automatic handover on the same account, once a chat is", 14.0, look.ink));
                 changed |= ui
                     .add(egui::DragValue::new(&mut self.config.context_at).range(10.0..=100.0).suffix("%").max_decimals(0))
                     .changed();
@@ -1934,6 +2071,17 @@ impl App {
                     ui.label(plain("Even if background jobs are still running. This stops them.", 14.0, look.ink));
                 });
             }
+            ui.horizontal(|ui| {
+                changed |= toggle(ui, &mut self.config.close_idle, "Close Claude tabs not used for a while");
+                ui.label(plain("Close Claude tabs not used for", 14.0, look.ink));
+                let hours = egui::DragValue::new(&mut self.config.idle_hours).range(0.5..=48.0).speed(0.1);
+                changed |= ui.add(hours.suffix(" hours").max_decimals(1)).changed();
+            });
+            ui.label(plain(
+                "Only idle chats with nothing running, and never the tab on screen. The chats stay under Projects.",
+                12.5,
+                look.soft,
+            ));
             if changed {
                 self.save();
             }
