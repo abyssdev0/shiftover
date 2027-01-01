@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.0.0-beta.4
+
+- Terminals showing on the Dash are never closed for being unused
+- **Continue** on a chat that was moved to the background opens the running one, not an old copy
+- Closing a tab no longer marks a chat as ended when it carries on in the background
+- A chat that's watching for something isn't closed for being unused. After a handover its old tab still closes
+- An update that's ready is no longer offered again
+- Less reading at start when several long chats are open
+
 ## 1.0.0-beta.3
 
 - Shiftover tells you when a newer version is out. Press **Update now** to install it, or turn it off in Settings. Betas 1 and 2

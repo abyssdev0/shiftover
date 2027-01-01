@@ -585,8 +585,20 @@ fn background_jobs(jobs: &Value) -> Value {
 
 /// Watchers only report and may never end, so they don't count as work.
 fn unfinished(job: &Value) -> bool {
-    !matches!(text(job, "type"), "monitor" | "hook")
-        && !matches!(text(job, "status"), "completed" | "failed" | "killed" | "cancelled")
+    !matches!(text(job, "type"), "monitor" | "hook") && !ended(job)
+}
+
+fn ended(job: &Value) -> bool {
+    matches!(text(job, "status"), "completed" | "failed" | "killed" | "cancelled")
+}
+
+/// How many watchers could still wake the chat. They don't hold up a handover, but a chat nobody handed over still needs them.
+fn watchers(jobs: &Value) -> usize {
+    jobs.as_array().map_or(0, |jobs| jobs.iter().filter(|job| text(job, "type") == "monitor" && !ended(job)).count())
+}
+
+fn nothing_to_wake_it(chat: &Value) -> bool {
+    nothing_running(chat) && num(chat, "watchers") == 0.0
 }
 
 fn nothing_running(chat: &Value) -> bool {
@@ -654,6 +666,7 @@ pub fn on_hook(account: &str, data: &Value, at: f64) -> Res<()> {
             "Stop" => {
                 state["crons"] = json!(list(data, "session_crons").len());
                 state["background"] = background_jobs(&data["background_tasks"]);
+                state["watchers"] = json!(watchers(&data["background_tasks"]));
                 state["last_reply"] = json!(clip_end(text(data, "last_assistant_message"), 3000));
                 Some(("idle", "Finished, your turn".into()))
             }
@@ -662,6 +675,7 @@ pub fn on_hook(account: &str, data: &Value, at: f64) -> Res<()> {
                 state["limit_hit"] = json!(hit);
                 if data["background_tasks"].is_array() {
                     state["background"] = background_jobs(&data["background_tasks"]);
+                    state["watchers"] = json!(watchers(&data["background_tasks"]));
                 }
                 Some(("idle", if hit { "Stopped: usage limit reached" } else { "Stopped by an error" }.into()))
             }
@@ -710,7 +724,7 @@ pub fn chat_in_window<'a>(sessions: &'a [Value], window: &str) -> Option<&'a Val
     })
 }
 
-fn in_background(chat: &Value) -> bool {
+pub fn in_background(chat: &Value) -> bool {
     chat["in_background"].as_bool() == Some(true)
 }
 
@@ -732,6 +746,18 @@ pub struct Background {
     pub jobs: HashMap<String, String>,
     /// Chats that were moved to the background, and the job that carries each one on as a copy.
     pub parked: HashMap<String, String>,
+}
+
+impl Background {
+    /// What to open for a saved chat that's running in the background now: its own id or that of the copy carrying it on, and
+    /// what Claude Code calls it.
+    pub fn live(&self, id: &str) -> Option<(&str, &str)> {
+        let found = self.jobs.get_key_value(id).or_else(|| {
+            let parked = self.parked.get(id)?;
+            self.jobs.iter().find(|(copy, job)| *job == parked || copy.starts_with(parked.as_str()))
+        });
+        found.map(|(id, job)| (id.as_str(), job.as_str()))
+    }
 }
 
 pub fn background_chats(accounts: &[Account]) -> Background {
@@ -841,6 +867,12 @@ pub fn place_background_chats(
         }
     }
     *showing = found;
+}
+
+/// Whether a chat ends when this tab closes. One in the background carries on without it.
+pub fn ends_with_tab(chat: &Value, window: &str) -> bool {
+    let open = text(chat, "state") != "closed" || chat["parked"].as_bool() == Some(true);
+    text(chat, "window") == window && open && !in_background(chat)
 }
 
 /// Whether a tab holds another chat in use, so closing the tab would end that one too.
@@ -1715,7 +1747,7 @@ pub fn unused_windows(windows: &[String], sessions: &[Value]) -> Vec<String> {
     let last_used = sessions.iter().filter(open).max_by(|a, b| num(a, "state_at").total_cmp(&num(b, "state_at")));
     let spare = |s: &Value| {
         text(s, "state") == "closed"
-            || (text(s, "state") == "idle" && nothing_running(s) && last_used.is_none_or(|l| text(l, "id") != text(s, "id")))
+            || (text(s, "state") == "idle" && nothing_to_wake_it(s) && last_used.is_none_or(|l| text(l, "id") != text(s, "id")))
     };
     let unused = |window: &&String| {
         let mut chats = sessions.iter().filter(|s| text(s, "window") == window.as_str()).peekable();
@@ -1725,11 +1757,11 @@ pub fn unused_windows(windows: &[String], sessions: &[Value]) -> Vec<String> {
 }
 
 /// Of these tabs, each with when it was last typed into, the ones nobody has used for this long. One is left alone while its
-/// chat works, waits for an answer, has jobs or reminders of its own, or was stopped by a limit.
+/// chat works, waits for an answer, has jobs, watchers or reminders of its own, or was stopped by a limit.
 pub fn idle_tabs(tabs: &[(String, f64)], sessions: &[Value], hours: f64, at: f64) -> Vec<String> {
     let quiet = |since: f64| at - since >= hours * 3600.0;
     let spare = |s: &Value| {
-        let free = in_background(s) || !used(s) || nothing_running(s) && num(s, "crons") == 0.0;
+        let free = in_background(s) || !used(s) || nothing_to_wake_it(s) && num(s, "crons") == 0.0;
         text(s, "state") == "closed"
             || text(s, "state") == "idle" && free && s["limit_hit"].as_bool() != Some(true) && quiet(num(s, "state_at"))
     };

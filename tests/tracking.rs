@@ -655,6 +655,7 @@ fn only_tabs_left_alone_for_long_enough_close() {
         chat("asking", json!({"state": "waiting"})),
         chat("job", json!({"background": ["npm test"]})),
         chat("reminder", json!({"crons": 1})),
+        chat("watcher", json!({"watchers": 1})),
         chat("limit", json!({"limit_hit": true})),
     ];
     let mut tabs: Vec<_> = all.iter().map(|s| (text(s, "id").to_owned(), T)).collect();
@@ -669,7 +670,36 @@ fn watchers_and_finished_jobs_do_not_keep_a_tab_open() {
     let jobs = json!([{"id": "1", "type": "monitor", "description": "live updates"},
                       {"id": "2", "type": "shell", "command": "done", "status": "completed"}]);
     hook("watch", "watcha", "Stop", json!({"background_tasks": jobs}), T);
-    assert_eq!(sessions("watcha")[0]["background"], json!([]));
+    let chat = &sessions("watcha")[0];
+    assert_eq!((&chat["background"], &chat["watchers"]), (&json!([]), &json!(1)));
+    let jobs = json!([{"id": "1", "type": "monitor", "status": "completed"}]);
+    hook("watch", "watcha", "Stop", json!({"background_tasks": jobs}), T + 1.0);
+    assert_eq!(sessions("watcha")[0]["watchers"], 0);
+}
+
+#[test]
+fn closing_a_tab_leaves_its_background_chat_running() {
+    let chat = |more: Value| {
+        let mut chat = json!({"id": "a", "window": "w", "state": "idle"});
+        chat.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        ends_with_tab(&chat, "w")
+    };
+    assert!(chat(json!({})) && chat(json!({"state": "closed", "parked": true})));
+    assert!(!chat(json!({"in_background": true})) && !chat(json!({"state": "closed"})) && !chat(json!({"window": "x"})));
+}
+
+#[test]
+fn a_chat_moved_to_the_background_is_continued_there() {
+    let pairs = |all: &[(&str, &str)]| all.iter().map(|(a, b)| ((*a).to_owned(), (*b).to_owned())).collect();
+    let running = Background {
+        jobs: pairs(&[("copy-1", "job1"), ("22aa-long", "job2")]),
+        parked: pairs(&[("old", "job1"), ("older", "22aa"), ("finished", "job9")]),
+        ..Background::default()
+    };
+    assert_eq!(running.live("copy-1"), Some(("copy-1", "job1")));
+    assert_eq!(running.live("old"), Some(("copy-1", "job1")));
+    assert_eq!(running.live("older"), Some(("22aa-long", "job2")));
+    assert_eq!((running.live("finished"), running.live("never")), (None, None));
 }
 
 #[test]

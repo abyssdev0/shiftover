@@ -254,6 +254,26 @@ enum View {
     Settings,
 }
 
+/// Whether someone could be looking at a tab: the chosen one on an account's page, or any that the Dash shows.
+fn on_screen(view: &View, selected: &HashMap<(bool, String), String>, off: &HashSet<String>, tab: &String) -> bool {
+    match view {
+        View::Account(owner) => selected.get(&(false, owner.clone())) == Some(tab),
+        View::Dash => !off.contains(tab),
+        _ => false,
+    }
+}
+
+#[test]
+fn tabs_on_the_dash_count_as_on_screen() {
+    let chosen = HashMap::from([((false, "one".to_owned()), "a".to_owned())]);
+    let off = HashSet::from(["b".to_owned()]);
+    let shown = |view: View| ["a", "b", "c"].map(|tab| on_screen(&view, &chosen, &off, &tab.to_owned()));
+    assert_eq!(shown(View::Dash), [true, false, true]);
+    assert_eq!(shown(View::Account("one".into())), [true, false, false]);
+    assert_eq!(shown(View::Account("two".into())), [false; 3]);
+    assert_eq!(shown(View::Overview), [false; 3]);
+}
+
 #[derive(Default, Clone)]
 struct Snapshot {
     sessions: Vec<Value>,
@@ -583,14 +603,11 @@ impl App {
         if !self.config.close_idle {
             return;
         }
-        let shown = match &self.view {
-            View::Account(id) => self.selected.get(&(false, id.clone())),
-            _ => None,
-        };
+        let shown = |id: &String| on_screen(&self.view, &self.selected, &self.windows_off, id);
         let busy = |id: &String| self.closing.iter().any(|c| c.new_window == *id || text(&c.chat, "window") == id);
         let mut tabs = vec![];
         let mut unused = vec![];
-        for (id, tab) in self.windows.iter().filter(|(id, t)| !t.helper && Some(*id) != shown && !busy(id)) {
+        for (id, tab) in self.windows.iter().filter(|(id, t)| !t.helper && !shown(id) && !busy(id)) {
             let quiet = tab.used.get().elapsed().as_secs_f64();
             if tab.exited.is_none() {
                 tabs.push((id.clone(), now() - quiet));
@@ -635,8 +652,7 @@ impl App {
 
     /// A chat whose window was closed can't report it, so it's noted here.
     fn end_chats(&self, window: &str) {
-        let open = |s: &&Value| text(s, "state") != "closed" || s["parked"].as_bool() == Some(true);
-        for chat in self.snap.sessions.iter().filter(|s| text(s, "window") == window).filter(open) {
+        for chat in self.snap.sessions.iter().filter(|s| ends_with_tab(s, window)) {
             self.end_chat(chat);
         }
     }
@@ -646,6 +662,9 @@ impl App {
         let window = text(chat, "window");
         if !shares_window(chat, &self.snap.sessions) && self.close_window(window) {
             self.note = "Window closed. The chat is still saved under Projects.".into();
+            if in_background(chat) {
+                self.end_chat(chat); // it still leaves the list, until it's used again
+            }
             return;
         }
         self.end_chat(chat);
@@ -794,9 +813,10 @@ impl App {
         if self.in_tab(&chat.id) && self.snap.sessions.iter().any(live) {
             return self.show_tab(&chat.id);
         }
-        // Two tabs can safely show the same background chat.
-        if self.job_of(chat).is_some() {
-            return self.reopen(chat);
+        // Read now, because resuming a chat that was just moved to the background would open an old copy of it.
+        let background = background_chats(&self.config.accounts);
+        if let Some((id, job)) = background.live(&chat.id) {
+            return if self.in_tab(id) { self.show_tab(id) } else { self.open_saved(chat, job) };
         }
         let live = self
             .snap
@@ -811,24 +831,24 @@ impl App {
                 Action::Continue(chat.clone()),
             );
         }
-        self.reopen(chat);
-    }
-
-    /// What Claude Code's background service calls a chat it's running now.
-    fn job_of(&self, chat: &Chat) -> Option<String> {
-        background_chats(&self.config.accounts).jobs.remove(&chat.id).filter(|job| !job.is_empty())
+        self.open_saved(chat, "");
     }
 
     fn reopen(&mut self, chat: &Chat) {
+        let background = background_chats(&self.config.accounts);
+        self.open_saved(chat, background.live(&chat.id).map_or("", |(_, job)| job));
+    }
+
+    /// `job` is what Claude Code's background service calls the chat, if it's running there.
+    fn open_saved(&mut self, chat: &Chat, job: &str) {
         let Some(account) = self.config.accounts.iter().find(|a| a.id == chat.account).cloned() else { return };
         let session = chat.session();
-        let job = self.job_of(chat).unwrap_or_default();
-        let result = continue_args(&account, chat, &job)
+        let result = continue_args(&account, chat, job)
             .and_then(|args| self.launch(&args, text(&session, "project"), &account.id, Some(&account), None));
         match result {
             Ok(window) => {
                 if let Some(tab) = self.windows.get_mut(&window) {
-                    tab.job = job;
+                    tab.job = job.to_owned();
                 }
             }
             Err(error) => self.fail(error),
@@ -965,8 +985,10 @@ impl App {
                     match found {
                         Ok(Some(release)) => {
                             self.update_note.clear();
+                            // The check may have started before an update that's in place by now.
+                            let known = matches!(&self.step, Step::Ready(version) if *version == release.version);
                             let news = Step::Found(release);
-                            if self.step != news && !matches!(self.step, Step::Installing) {
+                            if self.step != news && !known && !matches!(self.step, Step::Installing) {
                                 self.step = news;
                                 self.update_shown = true;
                             }

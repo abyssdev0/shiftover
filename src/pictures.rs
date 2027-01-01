@@ -146,7 +146,8 @@ struct Log {
 }
 
 impl Log {
-    fn read_on(&mut self, path: &Path) -> std::io::Result<()> {
+    /// Reads up to `most` more bytes, and the rest of the line it stops in.
+    fn read_on(&mut self, path: &Path, most: u64) -> std::io::Result<()> {
         let size = std::fs::metadata(path)?.len();
         if size < self.read {
             *self = Self::default();
@@ -156,7 +157,7 @@ impl Log {
         }
         let mut file = std::fs::File::open(path)?;
         file.seek(SeekFrom::Start(self.read))?;
-        let (mut file, mut raw, stop) = (BufReader::new(file), vec![], self.read + PART);
+        let (mut file, mut raw, stop) = (BufReader::new(file), vec![], self.read + most);
         while self.read < stop {
             raw.clear();
             let n = file.read_until(b'\n', &mut raw)?;
@@ -207,6 +208,7 @@ impl Logs {
     pub fn fill(&mut self, sessions: &mut [Value]) {
         let ids: HashSet<_> = sessions.iter().map(|s| text(s, "id")).collect();
         self.0.retain(|id, _| ids.contains(id.as_str()));
+        let mut room = PART; // shared, so many long logs can't hold up the window
         for session in sessions.iter_mut().filter(|s| s["pictures"].is_null() && num(s, "seen") > 0.0) {
             let (id, path) = (text(session, "id").to_owned(), text(session, "transcript").to_owned());
             // Only chats in a tab show pictures. A closed one keeps what was found while it was open.
@@ -215,7 +217,9 @@ impl Logs {
                 continue;
             }
             let log = self.0.entry(id).or_default();
-            let _ = log.read_on(Path::new(&path)); // tried again next time
+            let before = log.read;
+            let _ = log.read_on(Path::new(&path), room); // tried again next time
+            room = room.saturating_sub(log.read.saturating_sub(before));
             if !log.found["pictures"].is_null() {
                 session["pictures"] = log.found["pictures"].clone();
             }
