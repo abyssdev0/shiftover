@@ -34,14 +34,17 @@ fn standalone_status_and_hook() {
 fn standalone_helper_in_terminal() {
     let pair = native_pty_system().openpty(PtySize::default()).unwrap();
     let mut reader = pair.master.try_clone_reader().unwrap();
-    let mut writer = pair.master.take_writer().unwrap();
+    let writer = pair.master.take_writer().unwrap();
     let mut cmd = shiftover::interactive_command(APP, "demo");
     cmd.env("SHIFTOVER_HOME", std::env::temp_dir().join(shiftover::unique()));
     let mut child = pair.slave.spawn_command(cmd).unwrap();
     drop(pair.slave);
 
     let (tx, rx) = std::sync::mpsc::channel();
+    let shown = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let screen = shown.clone();
     std::thread::spawn(move || {
+        let mut writer = Some(writer);
         let mut data = [0; 1024];
         let mut out = Vec::new();
         while let Ok(n) = reader.read(&mut data) {
@@ -50,12 +53,17 @@ fn standalone_helper_in_terminal() {
             }
             out.extend_from_slice(&data[..n]);
             // Answer the ConPTY cursor query just like the tab does.
-            if out.ends_with(b"\x1b[6n") {
+            if out.ends_with(b"\x1b[6n")
+                && let Some(writer) = &mut writer
+            {
                 writer.write_all(b"\x1b[1;1R").unwrap();
             }
-            if String::from_utf8_lossy(&out).contains("Send one task") {
+            // Keep reading afterwards, like a tab does. On a Mac a program can't end until its last output has been read.
+            *screen.lock().unwrap() = String::from_utf8_lossy(&out).into_owned();
+            if String::from_utf8_lossy(&out).contains("Send one task")
+                && let Some(writer) = writer.take()
+            {
                 let _ = tx.send(writer);
-                break;
             }
         }
     });
@@ -75,7 +83,7 @@ fn standalone_helper_in_terminal() {
         std::thread::sleep(Duration::from_millis(50));
     }
     let _ = child.kill();
-    panic!("Helper did not close");
+    panic!("Helper did not close: {:?}", shown.lock().unwrap());
 }
 
 /// Claude Code may end the helper server by force. Its helpers can't be left running with nobody waiting for them.

@@ -26,6 +26,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: cargo test --locked
+  mac-app:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
       - run: ./packaging/package-mac.sh
       - uses: actions/upload-artifact@v4
         if: always()
