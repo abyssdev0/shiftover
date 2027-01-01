@@ -1,11 +1,5 @@
 # Changelog
 
-## 1.0.0-beta.5
-
-- **Restart now** opens your terminals again after an update, each with its own chat. Helpers start a new chat. This works from
-  the first update after this version
-- Tabs for local models and custom programs no longer end as soon as they open
-
 ## 1.0.0-beta.4
 
 - Terminals showing on the Dash are never closed for being unused

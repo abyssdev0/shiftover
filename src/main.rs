@@ -3,7 +3,6 @@
 mod dash;
 mod gallery;
 mod notify;
-mod reopen;
 mod terminal;
 mod themes;
 mod tool;
@@ -1176,11 +1175,9 @@ impl App {
             Step::Ready(version) => {
                 let stops = match self.open_tabs() {
                     0 => String::new(),
-                    1 => " Restarting now stops anything running in the open terminal, then opens it again with its chat.".into(),
+                    1 => " Restarting now stops the open terminal and anything running in it. Its chat stays saved.".into(),
                     n => {
-                        format!(
-                            " Restarting now stops anything running in the {n} open terminals, then opens them again with their chats."
-                        )
+                        format!(" Restarting now stops {n} open terminals and anything running in them. Their chats stay saved.")
                     }
                 };
                 (
@@ -2485,11 +2482,6 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
-        if self.restart
-            && let Err(error) = self.remember_tabs()
-        {
-            log_error(&format!("remember tabs: {error}"));
-        }
         self.windows.clear();
         terminal::finish();
         if self.restart
@@ -2522,7 +2514,6 @@ fn main() -> eframe::Result {
         options,
         Box::new(|cc| {
             let mut app = App::new(&cc.egui_ctx);
-            app.bring_back_tabs();
 
             // Used by the screenshot test only.
             match std::env::var("SHIFTOVER_VIEW").as_deref() {

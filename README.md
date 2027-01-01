@@ -193,9 +193,8 @@ While it's open, Shiftover asks GitHub for a newer version when it starts and ev
 **Update now** or **Later**. Nothing is downloaded until you press **Update now**.
 
 An update is checked against its checksum and test-started before it replaces the app. Your open chats keep running. The new
-version starts the next time you open Shiftover, or when you press **Restart now**. That stops what the
-open terminals are running, then opens them again with their chats. Helpers start a new chat. Turn updates off, or check
-yourself, under **Settings > Updates**.
+version starts the next time you open Shiftover, or when you press **Restart now**, which stops the open terminals. Turn this off,
+or check yourself, under **Settings > Updates**.
 
 ## If something goes wrong
 

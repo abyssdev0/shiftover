@@ -1214,8 +1214,7 @@ pub fn quiet(program: impl AsRef<std::ffi::OsStr>) -> Command {
 }
 
 /// A Windows GUI process doesn't own a pseudoconsole. Start a console host in the tab,
-/// passing both variable values as data, never interpolated into the script. PowerShell's own `&` doesn't wait for a GUI
-/// program, so the tab would end at once.
+/// passing both variable values as data, never interpolated into the script.
 pub fn interactive_command(exe: &str, helper: &str) -> portable_pty::CommandBuilder {
     #[cfg(windows)]
     {
@@ -1227,9 +1226,7 @@ pub fn interactive_command(exe: &str, helper: &str) -> portable_pty::CommandBuil
             "-NoProfile",
             "-NonInteractive",
             "-Command",
-            "$q = [char]34; $i = New-Object Diagnostics.ProcessStartInfo $env:SHIFTOVER_APP, \
-             ('interactive ' + $q + $env:SHIFTOVER_HELPER + $q); $i.UseShellExecute = $false; \
-             $p = [Diagnostics.Process]::Start($i); $p.WaitForExit(); exit $p.ExitCode",
+            "& $env:SHIFTOVER_APP interactive $env:SHIFTOVER_HELPER; exit $LASTEXITCODE",
         ]);
         cmd.env("SHIFTOVER_APP", exe);
         cmd.env("SHIFTOVER_HELPER", helper);
