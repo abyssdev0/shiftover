@@ -6,7 +6,7 @@
 
 **Hand over your Claude Code work without starting again.**
 
-A small Windows and Mac app that shows how much of each limit you've used, moves work into a fresh chat with a short handover
+A small app for Windows, Mac and Linux that shows how much of each limit you've used, moves work into a fresh chat with a short handover
 sheet, and lets Claude pass jobs to ChatGPT, Gemini, other AI tools or models running on your own PC.
 
 [Download](../../releases) · [Get started](#get-started) · [Local models](#local-models) · [Other AI helpers](#other-ai-helpers) · [Report a problem](../../issues)
@@ -47,7 +47,14 @@ sheet, and lets Claude pass jobs to ChatGPT, Gemini, other AI tools or models ru
 
 ## Get started
 
-You need Windows or macOS 11 or newer, and [Claude Code](https://code.claude.com/docs) already installed.
+You need Windows, macOS 11 or newer, or Linux, and [Claude Code](https://code.claude.com/docs) already installed.
+
+### On Windows
+
+1. Download `Shiftover.exe` from [Releases](../../releases) and put it in a folder with no spaces in its path, such
+   as `C:\Shiftover`. Keep it there while chats are open. The app runs its hooks and helpers from that same file.
+2. Open `Shiftover.exe`. The app isn't signed, so Windows may show "unknown publisher". You can check the download against
+   `SHA256SUMS.txt` with `Get-FileHash Shiftover.exe`, or [build it yourself](#build-it-yourself).
 
 ### On a Mac
 
@@ -59,9 +66,8 @@ You need Windows or macOS 11 or newer, and [Claude Code](https://code.claude.com
    runs on Apple silicon and Intel Macs.
 2. Open it. The app isn't signed with Apple, so macOS blocks it the first time. Go to **System Settings > Privacy & Security**
    and press **Open Anyway**. You only do this once.
-3. Choose a project, then press **Fresh chat** on an account.
 
-Everything below works the same on a Mac, with these differences:
+Some things differ on a Mac:
 
 - Copy and paste with Cmd+C and Cmd+V. Ctrl+C always interrupts.
 - Cmd+Left and Cmd+Right go to the start and end of the line, and Cmd+Backspace deletes back to the start.
@@ -69,14 +75,28 @@ Everything below works the same on a Mac, with these differences:
 - Clicking a notification doesn't bring Shiftover to the front.
 - macOS asks before Shiftover reaches AI models on your network, or folders such as Documents. Press **Allow** if you want that.
 
-### On Windows
+### On Linux
 
-1. Download `Shiftover.exe` from [Releases](../../releases) and put it in a folder with no spaces in its path, such
-   as `C:\Shiftover`. Keep it there while chats are open. The app runs its hooks and helpers from that same file.
-2. Open `Shiftover.exe`. The app isn't signed, so Windows may show "unknown publisher". You can check the download against
-   `SHA256SUMS.txt` with `Get-FileHash Shiftover.exe`, or [build it yourself](#build-it-yourself).
-3. Choose a project, then press **Fresh chat** on an account. The first one uses your existing Claude Code login.
-4. Work as normal. Usage appears within a minute or so of signing in.
+> **The Linux version is new and hasn't been fully tested.** It passes its automatic tests, but it hasn't been tried with real
+> Claude Code chats or on a normal desktop yet. Expect rough edges, and please [report problems](../../issues).
+
+1. Download `Shiftover-linux-x86_64` from [Releases](../../releases). It needs a 64-bit PC with glibc 2.35 or newer, such as
+   Ubuntu 22.04, Debian 12 or Fedora 36.
+2. In the download folder, run the lines below. They add Shiftover to your app menu and put the program in `~/.local/bin`, so you
+   can delete the download afterwards. To check it first, compare it with `SHA256SUMS-linux.txt` using `sha256sum`.
+
+   ```
+   chmod +x Shiftover-linux-x86_64
+   ./Shiftover-linux-x86_64 --install
+   ```
+
+Shiftover uses a few tools most desktops already have: `curl` for updates, `notify-send` for alerts, and `zenity` or a desktop
+portal to pick folders. On Wayland it runs through XWayland.
+
+### First chat
+
+1. Choose a project, then press **Fresh chat** on an account. The first one uses your existing Claude Code login.
+2. Work as normal. Usage appears within a minute or so of signing in.
 
 Usage refreshes after each reply in a chat opened from Shiftover, every few minutes while the app is open, and when you press
 **Refresh**. Checking it doesn't use any of your limit. Live tasks come only from chats opened in Shiftover. Those chats use its status line in place of your own, and your Claude settings
@@ -124,7 +144,7 @@ Dash only names those while they run.
 
 ### Themes
 
-Pick light, dark or **Match Windows** (**Match macOS** on a Mac), and a colour theme, under **Settings > Appearance**.
+Pick light, dark or **Match Windows** (**Match macOS** on a Mac, **Match system** on Linux), and a colour theme, under **Settings > Appearance**.
 
 ### Handing over
 
@@ -183,13 +203,13 @@ Then ask Claude something like *"Get Ollama to summarise this project."* Local m
 ## Other AI helpers
 
 Go to **Settings > Add another helper AI** and pick one. If its tool is missing, the helper's page shows the install command.
-Run it in PowerShell, or Terminal on a Mac, restart Shiftover, then open the helper's page and press **Open** to sign in.
+Run it in PowerShell, or a terminal on Mac and Linux, restart Shiftover, then open the helper's page and press **Open** to sign in.
 
 | Helper | Work is sent to | Install command |
 | --- | --- | --- |
 | ChatGPT (`codex`) | OpenAI | `npm install -g @openai/codex` |
 | Gemini (`gemini`) | Google | `npm install -g @google/gemini-cli` |
-| Grok (`grok`) | xAI | `irm https://x.ai/cli/install.ps1 \| iex`<br>Mac: `curl -fsSL https://x.ai/cli/install.sh \| bash` |
+| Grok (`grok`) | xAI | Windows: `irm https://x.ai/cli/install.ps1 \| iex`<br>Mac and Linux: `curl -fsSL https://x.ai/cli/install.sh \| bash` |
 | Copilot (`copilot`) | GitHub | `npm install -g @github/copilot` |
 | Qwen (`qwen`) | The provider you sign in to | `npm install -g @qwen-code/qwen-code` |
 | Mistral (`vibe`) | Mistral | `uv tool install --python 3.14 mistral-vibe` |
@@ -207,7 +227,7 @@ Shiftover asks each tool to stay read-only unless you turn on **Can edit files**
 
 Shiftover has no server, no analytics and no account of its own. Looking for [updates](#updates) asks GitHub for the public list of
 releases and sends nothing about you or your chats. Settings, activity and handover sheets stay in
-`%LOCALAPPDATA%\Shiftover`, and it never opens your login files. See [SECURITY.md](SECURITY.md) for the details.
+`%LOCALAPPDATA%\Shiftover`, `~/Library/Application Support/Shiftover` on a Mac, or `~/.local/share/Shiftover` on Linux, and it never opens your login files. See [SECURITY.md](SECURITY.md) for the details.
 
 ## Updates
 
@@ -225,20 +245,27 @@ yourself, under **Settings > Updates**.
 - **"Couldn't find claude":** check that `claude` works in a new terminal, then restart Shiftover.
 - **A local server shows as offline:** open `http://ADDRESS:11434/api/version` (Ollama) or `http://ADDRESS:8080/v1/models`
   (llama.cpp) in a browser on this PC. If that fails too, it's the server's network setting or firewall.
-- **Anything else:** look in `%LOCALAPPDATA%\Shiftover\errors.log`, then [open an issue](../../issues).
+- **Anything else:** look in `errors.log` in `%LOCALAPPDATA%\Shiftover`, or `~/.local/share/Shiftover` on Linux, then [open an issue](../../issues).
 
-To remove Shiftover, delete its folder and `%LOCALAPPDATA%\Shiftover`. Its notification name is one registry key,
-`HKEY_CURRENT_USER\Software\Classes\AppUserModelId\Shiftover`, which you can delete too. On a Mac, delete the app and
-`~/Library/Application Support/Shiftover`.
+To remove Shiftover on Linux, run `~/.local/bin/Shiftover --uninstall`, then delete `~/.local/share/Shiftover`.
+
+To remove it on Windows, delete its folder and `%LOCALAPPDATA%\Shiftover`. Its notification name is one registry key,
+`HKEY_CURRENT_USER\Software\Classes\AppUserModelId\Shiftover`, which you can delete too.
+
+On a Mac, delete the app and `~/Library/Application Support/Shiftover`.
 
 ## Build it yourself
 
 Install [Rust](https://rustup.rs) and Microsoft's C++ Build Tools, then run `cargo build --release --locked`.
-The standalone app is `target\release\shiftover.exe`. On a Mac, install Rust and run `xcode-select --install`, then
-`./packaging/package-mac.sh`. It makes `dist/Shiftover.app`. [CONTRIBUTING.md](CONTRIBUTING.md) explains how the code is laid out.
+The standalone app is `target\release\shiftover.exe`.
+
+On a Mac, install Rust and run `xcode-select --install`, then `./packaging/package-mac.sh`. It makes `dist/Shiftover.app`.
+
+On Linux, install Rust and a C compiler (`build-essential` on Ubuntu) and run the same command as on Windows. The app is
+`target/release/shiftover`. [CONTRIBUTING.md](CONTRIBUTING.md) explains how the code is laid out.
 
 ## Licence
 
-To read the embedded licence notices in PowerShell, run `.\Shiftover.exe --licenses | Out-Host`.
+To read the embedded licence notices, run `.\Shiftover.exe --licenses | Out-Host` in PowerShell, or `Shiftover --licenses` on Linux.
 
 [MIT](LICENSE). The libraries and fonts it includes are listed in [THIRD-PARTY-LICENSES.txt](THIRD-PARTY-LICENSES.txt).

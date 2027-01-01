@@ -1,7 +1,7 @@
 name: Build and test
 on:
   push:
-    branches: [main, mac]
+    branches: [main, mac, linux]
   pull_request:
   workflow_dispatch:
 permissions:
@@ -39,3 +39,16 @@ jobs:
             dist/Shiftover-mac.zip
             dist/SHA256SUMS-mac.txt
             dist/window.png
+  linux:
+    runs-on: ubuntu-22.04 # the oldest one, so the app also runs on older systems
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo test --locked
+      - run: cargo build --release --locked
+      - run: ./packaging/package.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Shiftover-linux
+          path: |
+            dist/Shiftover-linux-x86_64
+            dist/SHA256SUMS-linux.txt

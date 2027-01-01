@@ -686,9 +686,9 @@ impl App {
     fn open_helper(&mut self, helper: &Helper, project: &str) {
         let mut env = None;
         let args = match helper.kind.as_str() {
-            "local" | "custom" => std::env::current_exe()
-                .map_err(|e| e.to_string())
-                .map(|p| vec![p.to_string_lossy().into_owned(), "interactive".into(), helper.id.clone()]),
+            "local" | "custom" => {
+                my_exe().map(|p| vec![p.to_string_lossy().into_owned(), "interactive".into(), helper.id.clone()])
+            }
             kind => {
                 helpers::tool(kind).ok_or_else(|| format!("{} isn't a helper this version knows.", helper.name)).and_then(|t| {
                     let program = find_program(t.program)
@@ -1147,7 +1147,7 @@ impl App {
         self.step = Step::Installing;
         let (send, ctx) = (self.send.clone(), self.ctx.clone());
         std::thread::spawn(move || {
-            let done = std::env::current_exe().map_err(|e| e.to_string()).and_then(|exe| update::install(&release, &exe));
+            let done = my_exe().and_then(|exe| update::install(&release, &exe));
             let _ = send.send(Event::Updated(done, release));
             ctx.request_repaint();
         });
@@ -1847,7 +1847,7 @@ impl App {
                 ui.label(plain(
                     format!(
                         "Run this in {}, then restart Shiftover and open it once to sign in.",
-                        if cfg!(windows) { "PowerShell" } else { "Terminal" }
+                        if cfg!(windows) { "PowerShell" } else { "a terminal" }
                     ),
                     13.0,
                     look.soft,
@@ -2274,10 +2274,12 @@ impl App {
             ui.horizontal(|ui| {
                 changed |= toggle(ui, &mut self.config.alerts, "Alert me when an account is nearly full");
                 ui.label(plain(
-                    if cfg!(target_os = "macos") {
+                    if cfg!(windows) {
+                        "Windows notification and sound when an account reaches"
+                    } else if cfg!(target_os = "macos") {
                         "Mac notification and sound when an account reaches"
                     } else {
-                        "Windows notification and sound when an account reaches"
+                        "Notification and sound when an account reaches"
                     },
                     14.0,
                     look.ink,
@@ -2338,7 +2340,16 @@ impl App {
                 let mut theme = ui.ctx().options(|o| o.theme_preference);
                 let before = theme;
                 for (value, name) in [
-                    (egui::ThemePreference::System, if cfg!(target_os = "macos") { "Match macOS" } else { "Match Windows" }),
+                    (
+                        egui::ThemePreference::System,
+                        if cfg!(windows) {
+                            "Match Windows"
+                        } else if cfg!(target_os = "macos") {
+                            "Match macOS"
+                        } else {
+                            "Match system"
+                        },
+                    ),
                     (egui::ThemePreference::Light, "Light"),
                     (egui::ThemePreference::Dark, "Dark"),
                 ] {
@@ -2454,6 +2465,10 @@ impl eframe::App for App {
                 Action::Quit,
             );
         }
+        #[cfg(target_os = "linux")]
+        if ctx.input(|i| i.events.contains(&egui::Event::WindowFocused(true))) {
+            match_desktop(ctx);
+        }
         self.update(ctx);
     }
 
@@ -2508,22 +2523,39 @@ impl eframe::App for App {
         self.windows.clear();
         terminal::finish();
         if self.restart
-            && let Err(error) = std::env::current_exe().and_then(|exe| quiet(exe).spawn())
+            && let Err(error) = my_exe().and_then(|exe| quiet(exe).spawn().map_err(|e| e.to_string()))
         {
             log_error(&format!("restart: {error}"));
         }
     }
 }
 
+/// Linux doesn't tell the window whether the desktop is light or dark, so ask when it opens and when it's used again.
+#[cfg(target_os = "linux")]
+fn match_desktop(ctx: &egui::Context) {
+    let ctx = ctx.clone();
+    std::thread::spawn(move || {
+        if let Some(light) = linux::light_desktop() {
+            let theme = if light { egui::Theme::Light } else { egui::Theme::Dark };
+            if ctx.options_mut(|o| std::mem::replace(&mut o.fallback_theme, theme)) != theme {
+                ctx.request_repaint();
+            }
+        }
+    });
+}
+
 fn main() -> eframe::Result {
+    let _ = my_exe(); // remember it before an update can change it
     if std::env::args_os().nth(1).is_some() {
         tool::run();
         return Ok(());
     }
     #[cfg(target_os = "macos")]
     mac::use_shell_path();
+    #[cfg(target_os = "linux")]
+    linux::find_programs_like_a_terminal();
     start_clean();
-    if let Ok(exe) = std::env::current_exe() {
+    if let Ok(exe) = my_exe() {
         update::clean(&exe);
     }
     let options = eframe::NativeOptions {
@@ -2545,6 +2577,8 @@ fn main() -> eframe::Result {
             }
             let mut app = App::new(&cc.egui_ctx);
             app.bring_back_tabs();
+            #[cfg(target_os = "linux")]
+            match_desktop(&cc.egui_ctx);
 
             // Used by the screenshot test only.
             match std::env::var("SHIFTOVER_VIEW").as_deref() {

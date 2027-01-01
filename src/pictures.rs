@@ -28,7 +28,7 @@ pub fn changed(path: &Path) -> Option<SystemTime> {
 }
 
 fn locate(words: &str, folder: &Path) -> Option<PathBuf> {
-    let words = words.strip_prefix("file:///").unwrap_or(words);
+    let words = words.strip_prefix(if cfg!(windows) { "file:///" } else { "file://" }).unwrap_or(words);
     if crate::on_network(words) {
         return None;
     }

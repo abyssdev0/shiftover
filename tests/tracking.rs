@@ -841,10 +841,10 @@ fn garbled_bytes_do_not_end_a_log_or_the_helper_server() {
 #[test]
 fn only_a_newer_release_with_a_checksum_is_offered() {
     let release = |tag: &str, edit: &dyn Fn(&mut Value)| {
-        let from = format!("{}/download/{tag}/{}", update::PAGE, update::ASSET);
+        let from = format!("{}/download/{tag}/{}", update::PAGE, update::file_name());
         let mut one = json!({"tag_name": tag, "draft": false, "assets": [
             {"name": "SHA256SUMS.txt"},
-            {"name": update::ASSET, "browser_download_url": from, "digest": format!("sha256:{}", "aB".repeat(32))}]});
+            {"name": update::file_name(), "browser_download_url": from, "digest": format!("sha256:{}", "aB".repeat(32))}]});
         edit(&mut one);
         one
     };
@@ -876,7 +876,7 @@ fn only_a_newer_release_with_a_checksum_is_offered() {
 fn an_update_swaps_the_program_or_changes_nothing() {
     let folder = std::env::temp_dir().join(unique());
     std::fs::create_dir_all(&folder).unwrap();
-    let named = |name: &str| format!("{name}.{}", update::ENDING);
+    let named = |name: &str| format!("{name}{}", update::ENDING);
     let (exe, new) = (folder.join(named("My app")), folder.join(named("My app.new-1")));
     let read = || std::fs::read_to_string(&exe).unwrap();
     std::fs::write(&exe, "old").unwrap();

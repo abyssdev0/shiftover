@@ -202,7 +202,15 @@ fn explorer(how: &str, path: &Path) {
         use std::os::windows::process::CommandExt;
         let _ = std::process::Command::new("explorer").raw_arg(format!("{how}\"{}\"", path.display())).spawn();
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    if how.is_empty() {
+        let mut command = std::process::Command::new("xdg-open");
+        command.arg(path);
+        let _ = linux::start(command);
+    } else {
+        linux::show_in_folder(path);
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let mut command;
         if cfg!(target_os = "macos") {
