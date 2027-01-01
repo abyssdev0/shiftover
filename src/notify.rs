@@ -1,4 +1,4 @@
-//! Windows notifications.
+//! Notifications from Windows or macOS.
 use eframe::egui;
 
 #[cfg(windows)]
@@ -30,7 +30,27 @@ pub fn show(title: &str, body: &str, ctx: &egui::Context) {
     });
 }
 
-#[cfg(not(windows))]
+/// Through macOS's own script tool, because an app needs a paid Apple signature to be sure of showing its own.
+#[cfg(target_os = "macos")]
+pub fn show(title: &str, body: &str, ctx: &egui::Context) {
+    const SCRIPT: &str = "on run argv
+display notification (item 2 of argv) with title (item 1 of argv) sound name \"Glass\"
+end run";
+    let (title, body) = (title.to_owned(), body.to_owned());
+    ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Informational));
+    std::thread::spawn(move || {
+        // The words are passed as data, never as part of the script.
+        let shown = shiftover::quiet("/usr/bin/osascript").args(["-e", SCRIPT, "--", &title, &body]).output();
+        let problem = match shown {
+            Ok(out) if out.status.success() => return,
+            Ok(out) => String::from_utf8_lossy(&out.stderr).trim().to_owned(),
+            Err(error) => error.to_string(),
+        };
+        shiftover::log_error(&format!("notification: {problem}"));
+    });
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn show(title: &str, _body: &str, ctx: &egui::Context) {
     shiftover::log_error(&format!("notification: {title}"));
     ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Critical));

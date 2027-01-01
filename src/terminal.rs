@@ -11,6 +11,7 @@ static CLOSING: Mutex<Vec<JoinHandle<()>>> = Mutex::new(vec![]);
 type Spot = (u16, u16);
 /// Ctrl+X Ctrl+S, Claude Code's own shortcut for sending waiting messages and the draft right away.
 const SEND_NOW: &[u8] = b"\x18\x13";
+const MAC: bool = cfg!(target_os = "macos");
 
 pub struct Terminal {
     pub number: usize,
@@ -173,6 +174,11 @@ impl Terminal {
                 stop_all_of(process);
             }
             let _ = killer.kill();
+            #[cfg(unix)]
+            if let Some(process) = process {
+                // SAFETY: nothing else waits for it once its tab is closed. Until someone does, it stays in the process list.
+                unsafe { libc::waitpid(process as libc::pid_t, std::ptr::null_mut(), 0) };
+            }
             drop(master);
         });
         if let Ok(mut closing) = CLOSING.lock() {
@@ -370,7 +376,8 @@ impl Terminal {
                 let bytes = match event {
                     // That Ctrl+C copied the selection, so it doesn't also interrupt the program.
                     egui::Event::Copy if std::mem::take(&mut copied) => continue,
-                    egui::Event::Text(s) if held.alt => format!("\x1b{s}").into_bytes(),
+                    // On a Mac, Option types symbols such as # and €.
+                    egui::Event::Text(s) if held.alt && !MAC => format!("\x1b{s}").into_bytes(),
                     egui::Event::Text(s) => s.into_bytes(),
                     egui::Event::Paste(s) => {
                         self.paste(&s);
@@ -379,6 +386,8 @@ impl Terminal {
                     // The program reads the picture itself. Claude Code listens for Alt+V on Windows, the others for Ctrl+V.
                     egui::Event::PasteImage(_) if !self.helper && cfg!(windows) => b"\x1bv".to_vec(),
                     egui::Event::PasteImage(_) => vec![22],
+                    // Cmd+C and Cmd+X. On a Mac, Ctrl+C and Ctrl+X arrive as keys.
+                    egui::Event::Copy | egui::Event::Cut if MAC => continue,
                     egui::Event::Copy => vec![3],
                     egui::Event::Cut => vec![24],
                     egui::Event::Key { key: egui::Key::V, pressed: true, modifiers: m, .. } if m.ctrl && m.shift && !m.alt => {
@@ -418,8 +427,18 @@ impl Drop for Terminal {
 
 fn key_bytes(key: egui::Key, m: egui::Modifiers, application: bool) -> Option<Vec<u8>> {
     use egui::Key::*;
+    if m.mac_cmd {
+        // What Mac terminals send for the start and end of the line, and for deleting back to its start.
+        return match key {
+            ArrowLeft => Some(vec![1]),
+            ArrowRight => Some(vec![5]),
+            Backspace => Some(vec![21]),
+            _ => None,
+        };
+    }
     if m.ctrl && (A..=Z).contains(&key) {
-        if matches!(key, C | V) && !m.alt {
+        // Elsewhere these two arrive as copy and paste instead.
+        if matches!(key, C | V) && !m.alt && !MAC {
             return None;
         }
         let code = key as u8 - A as u8 + 1;
@@ -574,6 +593,10 @@ mod tests {
         assert_eq!(with(egui::Modifiers::CTRL | egui::Modifiers::ALT, egui::Key::D), "\x1b\x04");
         assert_eq!(with(m, egui::Key::Home), "\x1b[H");
         assert!(key_bytes(egui::Key::V, egui::Modifiers::ALT, false).is_none()); // sent as text instead
+        assert_eq!(key_bytes(egui::Key::C, egui::Modifiers::CTRL, false), MAC.then(|| vec![3]));
+        assert_eq!(key_bytes(egui::Key::V, egui::Modifiers::CTRL, false), MAC.then(|| vec![22]));
+        assert_eq!(key_bytes(egui::Key::ArrowLeft, egui::Modifiers::MAC_CMD, false).unwrap(), [1]);
+        assert!(key_bytes(egui::Key::Q, egui::Modifiers::MAC_CMD, false).is_none());
         assert_eq!(readable(Color32::BLACK), Color32::BLACK);
         assert!((100. ..106.).contains(&brightness(readable(rgb(0xF6F7FB)))));
         assert_eq!(in_order(((2, 1), (1, 9))), ((1, 9), (2, 1)));
@@ -583,7 +606,6 @@ mod tests {
         assert_eq!(p.screen().cell(0, 0).unwrap().fgcolor(), vt100::Color::Idx(2));
     }
 
-    #[cfg(windows)]
     #[test]
     fn console_fixture() {
         // Only when the test below starts it. The variable alone is also set when tests run inside a Shiftover tab.
@@ -596,7 +618,6 @@ mod tests {
         println!("answer={}", line.trim().to_uppercase());
     }
 
-    #[cfg(windows)]
     fn wait(term: &Terminal, words: &str) {
         for _ in 0..400 {
             if term.words(true).contains(words) {
@@ -607,9 +628,8 @@ mod tests {
         panic!("missing {words}: {}", term.words(true));
     }
 
-    #[cfg(windows)]
     #[test]
-    fn windows_terminal_reads_and_writes() {
+    fn terminal_reads_and_writes() {
         let exe = std::env::current_exe().unwrap();
         let args = [exe.display().to_string(), "--exact".into(), "terminal::tests::console_fixture".into(), "--nocapture".into()];
         let (_, mut term) =
@@ -631,11 +651,12 @@ mod tests {
     }
 
     /// Closing a tab has to end what its program started too, and let go of the thread and memory behind it.
-    #[cfg(windows)]
     #[test]
     fn closing_ends_everything_and_lets_go() {
         let folder = std::env::temp_dir().display().to_string();
-        let args = ["cmd.exe", "/c", "ping -n 60 127.0.0.1"].map(str::to_owned);
+        let args =
+            if cfg!(windows) { ["cmd.exe", "/c", "ping -n 60 127.0.0.1"] } else { ["sh", "-c", "echo 127.0.0.1; sleep 60; :"] };
+        let args = args.map(str::to_owned);
         let mut screens = vec![];
         for _ in 0..5 {
             let (_, term) = Terminal::spawn(egui::Context::default(), "test", &args, &folder, None, None).unwrap();

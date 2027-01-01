@@ -77,3 +77,41 @@ fn standalone_helper_in_terminal() {
     let _ = child.kill();
     panic!("Helper did not close");
 }
+
+/// Claude Code may end the helper server by force. Its helpers can't be left running with nobody waiting for them.
+#[cfg(unix)]
+#[test]
+fn helpers_end_when_their_server_is_killed() {
+    let home = std::env::temp_dir().join(shiftover::unique());
+    std::fs::create_dir_all(&home).unwrap();
+    let note = home.join("pid");
+    let nap = format!("echo $$ > '{}'; sleep 60; :", note.display());
+    let helper = serde_json::json!({"id": "nap", "name": "nap", "kind": "custom", "command": ["sh", "-c", nap]});
+    shiftover::write_json(&home.join("config.json"), &serde_json::json!({"project": home, "helpers": [helper]})).unwrap();
+    let mut server = Command::new(APP)
+        .args(["helpers", "one"])
+        .env("SHIFTOVER_HOME", &home)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let ask = serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "ask_helper", "arguments": {"helper": "nap", "title": "nap", "task": "nap"}}});
+    writeln!(server.stdin.as_mut().unwrap(), "{ask}").unwrap();
+    let wait = |done: &dyn Fn() -> bool| {
+        (0..100).any(|_| {
+            done() || {
+                std::thread::sleep(Duration::from_millis(50));
+                false
+            }
+        })
+    };
+    let pid = || std::fs::read_to_string(&note).unwrap_or_default().trim().to_owned();
+    let alive = || Command::new("/bin/ps").args(["-p", &pid()]).stdout(Stdio::null()).status().unwrap().success();
+    assert!(wait(&|| !pid().is_empty()), "the helper never started");
+    assert!(alive());
+    server.kill().unwrap();
+    server.wait().unwrap();
+    assert!(wait(&|| !alive()), "the helper is still running");
+    std::fs::remove_dir_all(home).unwrap();
+}

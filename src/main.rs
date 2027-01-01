@@ -1724,7 +1724,7 @@ impl App {
         }
         if !others.is_empty() {
             ui.add_space(12.0);
-            ui.label(bold("Also found on this PC", 17.0, look.ink));
+            ui.label(bold(format!("Also found on this {PC}"), 17.0, look.ink));
             card(ui, |ui| {
                 for folder in others.iter().take(20) {
                     ui.horizontal(|ui| {
@@ -1830,7 +1830,7 @@ impl App {
                 }
             });
             ui.label(plain(
-                "Finds Ollama, llama.cpp and LM Studio on their usual ports. Add :port for any other. Use localhost for this PC.",
+                format!("Finds Ollama, llama.cpp and LM Studio on their usual ports. Add :port for any other. Use localhost for this {PC}."),
                 12.5,
                 look.soft,
             ));
@@ -1844,7 +1844,14 @@ impl App {
         card(ui, |ui| {
             if !here {
                 ui.label(bold(format!("{} isn't installed", tool.name), 16.0, WARN));
-                ui.label(plain("Run this in PowerShell, then restart Shiftover and open it once to sign in.", 13.0, look.soft));
+                ui.label(plain(
+                    format!(
+                        "Run this in {}, then restart Shiftover and open it once to sign in.",
+                        if cfg!(windows) { "PowerShell" } else { "Terminal" }
+                    ),
+                    13.0,
+                    look.soft,
+                ));
                 ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new(tool.install).monospace().size(13.0).color(look.ink));
                     if button(ui, "Copy", None) {
@@ -1875,7 +1882,7 @@ impl App {
         if helper.kind == "local" {
             let tokens: f64 = self.snap.jobs.iter().filter(|j| text(j, "helper") == id).map(|j| num(j, "tokens")).sum();
             card(ui, |ui| {
-                ui.label(plain("Tokens in the last 24 hours, free on your own PC", 13.0, look.soft));
+                ui.label(plain(format!("Tokens in the last 24 hours, free on your own {PC}"), 13.0, look.soft));
                 ui.label(bold(
                     if tokens >= 10_000.0 { format!("{:.0}k", tokens / 1000.0) } else { format!("{tokens:.0}") },
                     34.0,
@@ -2163,7 +2170,7 @@ impl App {
                 } else {
                     self.ask(
                         "Remove this account?",
-                        format!("{} is only removed from this app. Its login and saved chats stay on this PC.", account.name),
+                        format!("{} is only removed from this app. Its login and saved chats stay on this {PC}.", account.name),
                         "Remove",
                         Action::RemoveAccount(account.id),
                     );
@@ -2266,7 +2273,15 @@ impl App {
             let mut changed = false;
             ui.horizontal(|ui| {
                 changed |= toggle(ui, &mut self.config.alerts, "Alert me when an account is nearly full");
-                ui.label(plain("Windows notification and sound when an account reaches", 14.0, look.ink));
+                ui.label(plain(
+                    if cfg!(target_os = "macos") {
+                        "Mac notification and sound when an account reaches"
+                    } else {
+                        "Windows notification and sound when an account reaches"
+                    },
+                    14.0,
+                    look.ink,
+                ));
                 changed |= ui
                     .add(egui::DragValue::new(&mut self.config.alert_at).range(10.0..=99.0).suffix("%").max_decimals(0))
                     .changed();
@@ -2323,7 +2338,7 @@ impl App {
                 let mut theme = ui.ctx().options(|o| o.theme_preference);
                 let before = theme;
                 for (value, name) in [
-                    (egui::ThemePreference::System, "Match Windows"),
+                    (egui::ThemePreference::System, if cfg!(target_os = "macos") { "Match macOS" } else { "Match Windows" }),
                     (egui::ThemePreference::Light, "Light"),
                     (egui::ThemePreference::Dark, "Dark"),
                 ] {
@@ -2505,6 +2520,8 @@ fn main() -> eframe::Result {
         tool::run();
         return Ok(());
     }
+    #[cfg(target_os = "macos")]
+    mac::use_shell_path();
     start_clean();
     if let Ok(exe) = std::env::current_exe() {
         update::clean(&exe);
@@ -2521,6 +2538,11 @@ fn main() -> eframe::Result {
         "Shiftover",
         options,
         Box::new(|cc| {
+            #[cfg(target_os = "macos")]
+            {
+                mac::quit_asks_first();
+                mac::stay_awake_in_background();
+            }
             let mut app = App::new(&cc.egui_ctx);
             app.bring_back_tabs();
 

@@ -22,7 +22,19 @@ jobs:
         run: |
           $extra = @()
           if ($env:TAG.Contains("-")) { $extra += "--prerelease" }
-          $notes = @("Unofficial Windows-only beta. Download Shiftover.exe and save it in a path without spaces. The unsigned app may show an unknown publisher warning.", "", "Grok, Copilot, Qwen, Mistral and OpenCode have not been tested on real tasks.", "")
+          $notes = @("Unofficial beta. Windows: download Shiftover.exe and save it in a path without spaces. Mac: download Shiftover-mac.zip, open it and move Shiftover to Applications. The app is unsigned, so your system may warn you the first time.", "", "Grok, Copilot, Qwen, Mistral and OpenCode have not been tested on real tasks.", "")
           $notes + (Get-Content CHANGELOG.md | Select-Object -Skip 2) | Set-Content dist/notes.md -Encoding utf8
           gh release create $env:TAG dist/Shiftover.exe dist/SHA256SUMS.txt --draft --notes-file dist/notes.md --title "Shiftover $env:TAG" @extra
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+  mac:
+    needs: windows
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo test --locked
+      - run: ./packaging/package-mac.sh
+      - name: Add the Mac app to the draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: gh release upload "$TAG" dist/Shiftover-mac.zip dist/SHA256SUMS-mac.txt
