@@ -54,16 +54,18 @@ fn standalone_helper_in_terminal() {
                 writer.write_all(b"\x1b[1;1R").unwrap();
             }
             if String::from_utf8_lossy(&out).contains("Send one task") {
-                writer.write_all(b"/exit\r").unwrap();
                 let _ = tx.send(writer);
                 break;
             }
         }
     });
-    let _input = rx.recv_timeout(Duration::from_secs(12)).unwrap_or_else(|_| {
+    let mut input = rx.recv_timeout(Duration::from_secs(12)).unwrap_or_else(|_| {
         let _ = child.kill();
         panic!("No interactive prompt from the packaged GUI binary");
     });
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(child.try_wait().unwrap().is_none(), "The tab ended while its helper was waiting for a task");
+    input.write_all(b"/exit\r").unwrap();
 
     for _ in 0..100 {
         if let Some(exit) = child.try_wait().unwrap() {
