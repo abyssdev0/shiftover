@@ -3,6 +3,7 @@ pub mod helpers;
 pub mod history;
 pub mod local;
 pub mod pictures;
+pub mod update;
 
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
@@ -201,6 +202,8 @@ pub struct Config {
     pub close_busy: bool,
     pub close_idle: bool,
     pub idle_hours: f64,
+    /// Looks for a newer Shiftover now and then.
+    pub updates: bool,
     pub theme: String,
 }
 
@@ -226,6 +229,7 @@ impl Default for Config {
             close_busy: false,
             close_idle: true,
             idle_hours: 2.0,
+            updates: true,
             theme: "classic".into(),
         }
     }
@@ -291,6 +295,7 @@ impl Config {
         config.close_busy = saved["close_busy"].as_bool().unwrap_or(false);
         config.close_idle = saved["close_idle"].as_bool().unwrap_or(config.close_idle);
         config.idle_hours = saved["idle_hours"].as_f64().unwrap_or(config.idle_hours);
+        config.updates = saved["updates"].as_bool().unwrap_or(config.updates);
         config.theme = s(saved, "theme");
         config.context_at = saved["context_at"].as_f64().unwrap_or(config.context_at);
         config.auto_fresh = saved["auto_fresh"].as_bool().unwrap_or(false);
@@ -321,7 +326,7 @@ impl Config {
             &data_dir().join("config.json"),
             &json!({
             "accounts": accounts, "helpers": helpers, "projects": self.projects, "effort": self.effort, "model": self.model, "compact_at": self.compact_at, "ultracode": self.ultracode, "alerts": self.alerts, "alert_at": self.alert_at, "project": self.project, "limit_at": self.limit_at,
-            "auto_fresh": self.auto_fresh, "context_at": self.context_at, "close_old": self.close_old, "close_busy": self.close_busy, "close_idle": self.close_idle, "idle_hours": self.idle_hours, "theme": self.theme}),
+            "auto_fresh": self.auto_fresh, "context_at": self.context_at, "close_old": self.close_old, "close_busy": self.close_busy, "close_idle": self.close_idle, "idle_hours": self.idle_hours, "updates": self.updates, "theme": self.theme}),
         )
     }
 

@@ -296,6 +296,19 @@ enum Event {
     Servers(Res<Vec<local::Server>>),
     Models(String, Res<Vec<String>>),
     Usage(String, Res<()>),
+    /// What a look for a newer version found.
+    Update(Res<Option<update::Release>>),
+    Updated(Res<()>, update::Release),
+}
+
+/// How far an update has got.
+#[derive(Clone, PartialEq)]
+enum Step {
+    None,
+    Found(update::Release),
+    Installing,
+    /// In place, and used the next time the app starts.
+    Ready(String),
 }
 
 struct App {
@@ -345,6 +358,17 @@ struct App {
     /// Accounts whose usage is being asked for now, and when each was last asked.
     asking: HashSet<String>,
     asked: HashMap<String, f64>,
+    step: Step,
+    /// Whether there's an update message to show, and whether it's on screen yet.
+    update_shown: bool,
+    update_open: bool,
+    update_note: String,
+    updates_at: f64,
+    looking_for_update: bool,
+    /// When a key or the mouse was last used.
+    stirred: f64,
+    /// Opens the app again once this copy has closed.
+    restart: bool,
     send: Sender<Event>,
     receive: Receiver<Event>,
 }
@@ -432,6 +456,14 @@ impl App {
             models_at: 0.0,
             asking: HashSet::new(),
             asked: HashMap::new(),
+            step: Step::None,
+            update_shown: false,
+            update_open: false,
+            update_note: String::new(),
+            updates_at: 0.0,
+            looking_for_update: false,
+            stirred: now(),
+            restart: false,
             send,
             receive,
         }
@@ -928,6 +960,32 @@ impl App {
                         log_error(&format!("usage: {error}"));
                     }
                 }
+                Event::Update(found) => {
+                    self.looking_for_update = false;
+                    match found {
+                        Ok(Some(release)) => {
+                            self.update_note.clear();
+                            let news = Step::Found(release);
+                            if self.step != news && !matches!(self.step, Step::Installing) {
+                                self.step = news;
+                                self.update_shown = true;
+                            }
+                        }
+                        Ok(None) => self.update_note = "You have the newest version.".into(),
+                        Err(error) => {
+                            log_error(&format!("update check: {error}"));
+                            self.update_note = "Couldn't check just now.".into();
+                        }
+                    }
+                }
+                Event::Updated(Ok(()), release) => {
+                    self.step = Step::Ready(release.version);
+                    self.update_shown = true;
+                }
+                Event::Updated(Err(error), release) => {
+                    self.step = Step::Found(release);
+                    self.fail(format!("Shiftover wasn't changed. {error}\n\nYou can also get it from:\n{}", update::PAGE));
+                }
                 Event::Servers(Err(error)) => {
                     self.looking = false;
                     self.fail(error);
@@ -997,6 +1055,15 @@ impl App {
                 }
             });
         }
+        if ctx.input(|i| !i.events.is_empty()) {
+            self.stirred = now();
+        }
+        if self.config.updates
+            && now() - self.updates_at > 6.0 * 3600.0
+            && !matches!(self.step, Step::Installing | Step::Ready(_))
+        {
+            self.look_for_update(ctx);
+        }
         let usage = &self.snap.usage;
         let before = self.told.clone();
         let alerts = alerts_due(&self.config, &|id| usage.get(id).copied().unwrap_or_default(), &mut self.told, now());
@@ -1039,6 +1106,96 @@ impl App {
             }
         }
         ctx.request_repaint_after(Duration::from_millis(1000));
+    }
+
+    fn look_for_update(&mut self, ctx: &egui::Context) {
+        if std::mem::replace(&mut self.looking_for_update, true) {
+            return;
+        }
+        self.updates_at = now();
+        let (send, ctx) = (self.send.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let _ = send.send(Event::Update(update::check()));
+            ctx.request_repaint();
+        });
+    }
+
+    fn start_update(&mut self, release: update::Release) {
+        self.step = Step::Installing;
+        let (send, ctx) = (self.send.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let done = std::env::current_exe().map_err(|e| e.to_string()).and_then(|exe| update::install(&release, &exe));
+            let _ = send.send(Event::Updated(done, release));
+            ctx.request_repaint();
+        });
+    }
+
+    fn open_tabs(&self) -> usize {
+        self.windows.values().filter(|t| t.exited.is_none()).count()
+    }
+
+    /// The message about a newer version. It waits for a pause, so it never catches someone's typing.
+    fn update_message(&mut self, ctx: &egui::Context) {
+        self.update_open |= self.update_shown && now() - self.stirred > 3.0;
+        if !self.update_open {
+            return;
+        }
+        let (title, body, yes) = match &self.step {
+            Step::Found(r) => (
+                "A new version is out".to_owned(),
+                format!(
+                    "Shiftover {} can replace the one you have, {}. Your chats keep running while it downloads.",
+                    r.version,
+                    update::VERSION
+                ),
+                "Update now",
+            ),
+            Step::Ready(version) => {
+                let stops = match self.open_tabs() {
+                    0 => String::new(),
+                    1 => " Restarting now stops the open terminal and anything running in it. Its chat stays saved.".into(),
+                    n => {
+                        format!(" Restarting now stops {n} open terminals and anything running in them. Their chats stay saved.")
+                    }
+                };
+                (
+                    format!("Shiftover {version} is ready"),
+                    format!("It starts the next time you open Shiftover.{stops}"),
+                    "Restart now",
+                )
+            }
+            _ => return,
+        };
+        let (mut later, mut go) = (false, false);
+        let modal = egui::Modal::new(egui::Id::unique("update")).show(ctx, |ui| {
+            let look = look(ui);
+            ui.set_width(380.0);
+            ui.add_space(4.0);
+            ui.label(bold(title, 18.0, look.ink));
+            ui.label(plain(body, 14.0, look.soft));
+            ui.add_space(8.0);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                go = button(ui, yes, Some(accent()));
+                later = button(ui, "Later", None);
+            });
+        });
+        if later || go || modal.should_close() {
+            (self.update_shown, self.update_open) = (false, false);
+        }
+        if go {
+            self.update_or_restart();
+        }
+    }
+
+    fn update_or_restart(&mut self) {
+        match self.step.clone() {
+            Step::Found(release) => self.start_update(release),
+            Step::Ready(_) => {
+                self.restart = true;
+                self.run(Action::Quit);
+            }
+            _ => {}
+        }
     }
 
     fn offer(&self) -> Option<(Value, Account)> {
@@ -2169,10 +2326,55 @@ impl App {
                 }
             });
         });
+        self.updates_card(ui);
+    }
+
+    fn updates_card(&mut self, ui: &mut Ui) {
+        let look = look(ui);
+        card(ui, |ui| {
+            ui.label(bold("Updates", 16.0, look.ink));
+            ui.horizontal(|ui| {
+                if toggle(ui, &mut self.config.updates, "Look for new versions") {
+                    self.save();
+                }
+                ui.label(plain("Look for new versions", 14.0, look.ink));
+            });
+            ui.label(plain(
+                "Asks GitHub every 6 hours while the app is open. Nothing about you or your chats is sent.",
+                12.5,
+                look.soft,
+            ));
+            ui.horizontal(|ui| {
+                let yes = match &self.step {
+                    Step::None => "Check now",
+                    Step::Found(_) => "Update now",
+                    Step::Installing => "",
+                    Step::Ready(_) => "Restart now",
+                };
+                if !yes.is_empty() && !self.looking_for_update && button(ui, yes, None) {
+                    match self.step {
+                        Step::None => self.look_for_update(&ui.ctx().clone()),
+                        Step::Ready(_) if self.open_tabs() > 0 => (self.update_shown, self.update_open) = (true, true),
+                        _ => self.update_or_restart(),
+                    }
+                }
+                let words = match &self.step {
+                    _ if self.looking_for_update => "Checking".into(),
+                    Step::None => format!("You have {}. {}", update::VERSION, self.update_note),
+                    Step::Found(r) => format!("You have {}. {} is out.", update::VERSION, r.version),
+                    Step::Installing => "Updating. You can keep working.".into(),
+                    Step::Ready(version) => format!("{version} is ready. It starts the next time you open Shiftover."),
+                };
+                ui.label(plain(words, 12.5, look.soft));
+            });
+        });
     }
 
     fn dialogs(&mut self, ctx: &egui::Context) {
-        let Some(dialog) = &self.dialog else { return self.gallery.large_view(ctx) };
+        let Some(dialog) = &self.dialog else {
+            self.update_message(ctx);
+            return self.gallery.large_view(ctx);
+        };
         let (mut close, mut chosen) = (false, None);
         let modal = egui::Modal::new(egui::Id::unique("dialog")).show(ctx, |ui| {
             let look = look(ui);
@@ -2260,6 +2462,11 @@ impl eframe::App for App {
     fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
         self.windows.clear();
         terminal::finish();
+        if self.restart
+            && let Err(error) = std::env::current_exe().and_then(|exe| quiet(exe).spawn())
+        {
+            log_error(&format!("restart: {error}"));
+        }
     }
 }
 
@@ -2269,6 +2476,9 @@ fn main() -> eframe::Result {
         return Ok(());
     }
     start_clean();
+    if let Ok(exe) = std::env::current_exe() {
+        update::clean(&exe);
+    }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Shiftover")

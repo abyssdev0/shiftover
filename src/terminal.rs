@@ -45,7 +45,7 @@ fn size(rows: u16, cols: u16) -> PtySize {
 
 fn command(args: &[String], project: &str, account: Option<&Account>, window: &str) -> CommandBuilder {
     let mut cmd = match args {
-        [exe, mode, helper] if mode == "interactive" && std::env::current_exe().is_ok_and(|p| p == PathBuf::from(exe)) => {
+        [exe, mode, helper] if mode == "interactive" && std::env::current_exe().is_ok_and(|p| p == std::path::Path::new(exe)) => {
             interactive_command(exe, helper)
         }
         _ => {

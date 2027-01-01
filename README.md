@@ -183,8 +183,18 @@ Shiftover asks each tool to stay read-only unless you turn on **Can edit files**
 
 ## Privacy
 
-Shiftover has no server, no analytics and no account of its own. Settings, activity and handover sheets stay in
+Shiftover has no server, no analytics and no account of its own. Looking for [updates](#updates) asks GitHub for the public list of
+releases and sends nothing about you or your chats. Settings, activity and handover sheets stay in
 `%LOCALAPPDATA%\Shiftover`, and it never opens your login files. See [SECURITY.md](SECURITY.md) for the details.
+
+## Updates
+
+While it's open, Shiftover asks GitHub for a newer version when it starts and every 6 hours. If there is one, a message offers
+**Update now** or **Later**. Nothing is downloaded until you press **Update now**.
+
+An update is checked against its checksum and test-started before it replaces the app. Your open chats keep running. The new
+version starts the next time you open Shiftover, or when you press **Restart now**, which stops the open terminals. Turn this off,
+or check yourself, under **Settings > Updates**.
 
 ## If something goes wrong
 

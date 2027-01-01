@@ -798,3 +798,60 @@ fn garbled_bytes_do_not_end_a_log_or_the_helper_server() {
     let answer = server.wait_with_output().unwrap().stdout;
     assert_eq!(serde_json::from_slice::<Value>(&answer).unwrap()["id"], 7);
 }
+
+#[test]
+fn only_a_newer_release_with_a_checksum_is_offered() {
+    let release = |tag: &str, edit: &dyn Fn(&mut Value)| {
+        let from = format!("{}/download/{tag}/Shiftover.exe", update::PAGE);
+        let mut one = json!({"tag_name": tag, "draft": false, "assets": [
+            {"name": "SHA256SUMS.txt"},
+            {"name": "Shiftover.exe", "browser_download_url": from, "digest": format!("sha256:{}", "aB".repeat(32))}]});
+        edit(&mut one);
+        one
+    };
+    let pick = |tags: &[&str], current: &str| {
+        let all: Vec<_> = tags.iter().map(|t| release(t, &|_| ())).collect();
+        update::pick(&json!(all), current).map(|r| r.version)
+    };
+    let (beta, last) = ("1.0.0-beta.3", Some("1.0.0-beta.10".to_owned()));
+    assert_eq!(pick(&["v1.0.0-beta.9", "v1.0.0-beta.10", "v1.0.0-beta.2"], beta), last);
+    assert_eq!(pick(&["v1.0.0-beta.10", "v1.0.0", "v0.9.9"], beta).as_deref(), Some("1.0.0"));
+    assert_eq!(pick(&["v1.0.0-beta.3", "v1.0.0-beta.2", "nightly", "v1.0", "v1.0.0-beta.x", "v1.0.0-../../x"], beta), None);
+    assert_eq!(pick(&["v1.1.0-beta.1"], "1.0.0"), None, "a finished version is never swapped for a beta");
+
+    let odd: [&dyn Fn(&mut Value); 6] = [
+        &|r| r["draft"] = json!(true),
+        &|r| r["assets"] = json!(null),
+        &|r| r["assets"][1]["digest"] = json!(null),
+        &|r| r["assets"][1]["digest"] = json!("sha256:12"),
+        &|r| r["assets"][1]["browser_download_url"] = json!("http://github.com/abyssdev0/shiftover/releases/download/v2/x"),
+        &|r| r["assets"][1]["browser_download_url"] = json!("https://example.com/Shiftover.exe"),
+    ];
+    for edit in odd {
+        assert_eq!(update::pick(&json!([release("v2.0.0", edit)]), beta), None);
+    }
+    assert_eq!(update::pick(&json!({"message": "rate limit"}), beta), None);
+}
+
+#[test]
+fn an_update_swaps_the_program_or_changes_nothing() {
+    let folder = std::env::temp_dir().join(unique());
+    std::fs::create_dir_all(&folder).unwrap();
+    let (exe, new) = (folder.join("My app.exe"), folder.join("My app.new-1.exe"));
+    let read = || std::fs::read_to_string(&exe).unwrap();
+    std::fs::write(&exe, "old").unwrap();
+
+    assert!(update::swap(&new, &exe).is_err(), "there's nothing to put in its place");
+    assert_eq!(read(), "old");
+    std::fs::write(&new, "new").unwrap();
+    update::swap(&new, &exe).unwrap();
+    assert_eq!(read(), "new");
+
+    std::fs::write(folder.join("My app.old-notes.txt"), "").unwrap();
+    std::fs::write(folder.join("Other.exe"), "").unwrap();
+    update::clean(&exe);
+    let mut left: Vec<_> = std::fs::read_dir(&folder).unwrap().map(|f| f.unwrap().file_name().into_string().unwrap()).collect();
+    left.sort();
+    assert_eq!(left, ["My app.exe", "My app.old-notes.txt", "Other.exe"]);
+    std::fs::remove_dir_all(folder).unwrap();
+}

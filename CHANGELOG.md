@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.0-beta.3
+
+- Shiftover tells you when a newer version is out. Press **Update now** to install it, or turn it off in Settings. Betas 1 and 2
+  can't do this, so download this one yourself
+- Open chats keep running during an update. The new version starts when you next open the app, or when you press **Restart now**
+
 ## 1.0.0-beta.2
 
 - Download and run a single Windows executable. Hooks, helper chats and licence notices are built in.

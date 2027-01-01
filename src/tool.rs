@@ -346,6 +346,9 @@ pub fn run() {
         );
         return;
     }
+    if args.len() == 2 && args[1] == "--version" {
+        return println!("{}", update::VERSION);
+    }
     let [_, mode, account] = args.as_slice() else { return eprintln!("This is part of Shiftover. Start shiftover instead.") };
     #[cfg(windows)]
     if matches!(mode.as_str(), "helpers" | "interactive") {
