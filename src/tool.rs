@@ -335,6 +335,31 @@ fn end_helpers_with_me() {
     }
 }
 
+/// The same elsewhere. A small shell waits for this program to end in any way, then stops everything in its process group.
+#[cfg(unix)]
+fn end_helpers_with_me() {
+    use std::os::unix::process::CommandExt;
+    use std::process::Stdio;
+    // SAFETY: plain system calls. In a tab this program already leads a group, and then the first one changes nothing.
+    let group = unsafe {
+        libc::setpgid(0, 0);
+        libc::getpgrp()
+    };
+    let waiting = (group as u32 == std::process::id()).then(|| {
+        quiet("/bin/sh")
+            .args(["-c", "trap '' HUP INT TERM; read -r _; kill -s KILL -- \"-$0\"", &group.to_string()])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .spawn()
+    });
+    match waiting {
+        Some(Ok(shell)) => std::mem::forget(shell), // its input closes when this program ends
+        _ => log_error("helpers: couldn't set them to end with the chat"),
+    }
+}
+
 pub fn run() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() == 2 && args[1] == "--licenses" {
@@ -350,7 +375,6 @@ pub fn run() {
         return println!("{}", update::VERSION);
     }
     let [_, mode, account] = args.as_slice() else { return eprintln!("This is part of Shiftover. Start shiftover instead.") };
-    #[cfg(windows)]
     if matches!(mode.as_str(), "helpers" | "interactive") {
         end_helpers_with_me();
     }

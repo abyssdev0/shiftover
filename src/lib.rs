@@ -2,6 +2,8 @@
 pub mod helpers;
 pub mod history;
 pub mod local;
+#[cfg(target_os = "macos")]
+pub mod mac;
 pub mod pictures;
 pub mod update;
 
@@ -23,6 +25,9 @@ pub const LIST_TOOL: &str = "mcp__shiftover__show_tasks";
 const DAY: f64 = 86_400.0;
 const SHEET_LIMIT: usize = 9_000;
 
+/// What to call this computer.
+pub const PC: &str = if cfg!(target_os = "macos") { "Mac" } else { "PC" };
+
 pub fn now() -> f64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64())
 }
@@ -39,7 +44,8 @@ pub fn home() -> PathBuf {
 
 pub fn data_dir() -> PathBuf {
     let base = std::env::var_os("SHIFTOVER_HOME").map(PathBuf::from).unwrap_or_else(|| {
-        std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(|| home().join(".local/share")).join("Shiftover")
+        let usual = if cfg!(target_os = "macos") { "Library/Application Support" } else { ".local/share" };
+        std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(|| home().join(usual)).join("Shiftover")
     });
     for sub in ["sessions", "jobs", "handovers"] {
         let _ = fs::create_dir_all(base.join(sub));
@@ -1054,8 +1060,16 @@ fn behind_utc() -> Option<f64> {
         let minutes: u32 = key.get_value("ActiveTimeBias").ok()?;
         Some(f64::from(minutes as i32) * 60.0)
     }
-    #[cfg(not(windows))]
-    None
+    #[cfg(unix)]
+    {
+        let at = now() as _;
+        // SAFETY: both pointers are to values that live through the call, and all zeros is a valid `tm`.
+        let local = unsafe {
+            let mut local: libc::tm = std::mem::zeroed();
+            (!libc::localtime_r(&at, &mut local).is_null()).then_some(local)
+        };
+        local.map(|l| -(l.tm_gmtoff as f64))
+    }
 }
 
 /// Asks Claude Code for the account's usage. This is a report, not a message to Claude, so it uses none of the limit.
@@ -1247,10 +1261,20 @@ pub fn interactive_command(exe: &str, helper: &str) -> portable_pty::CommandBuil
 pub fn tool_path() -> Res<String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let shown = exe.to_string_lossy().replace('\\', "/");
-    if shown.contains(' ') {
+    // macOS runs a downloaded app from a hidden copy until it's moved. That copy is gone once the app closes.
+    if shown.contains("/AppTranslocation/") {
+        return Err("Quit Shiftover, move it to your Applications folder in Finder, then open it from there.".into());
+    }
+    if cfg!(windows) && shown.contains(' ') {
         return Err("Move the Shiftover folder somewhere without spaces in its path, such as C:\\Shiftover.".into());
     }
     Ok(shown)
+}
+
+/// The status line goes through a shell, so a path with spaces needs quotes. On Windows such a path is refused earlier.
+fn shell_word(path: &str) -> String {
+    let plain = |c: char| c.is_alphanumeric() || "/._-:".contains(c);
+    if cfg!(windows) || path.chars().all(plain) { path.to_owned() } else { format!("'{}'", path.replace('\'', r"'\''")) }
 }
 
 fn write_launch_files(account: &str) -> Res<(PathBuf, PathBuf)> {
@@ -1269,8 +1293,7 @@ fn write_launch_files(account: &str) -> Res<(PathBuf, PathBuf)> {
     for event in ["PreToolUse", "PostToolUse", "PermissionRequest"] {
         hooks.insert(event.into(), hook(true));
     }
-    let mut settings =
-        json!({"statusLine": {"type": "command", "command": format!("{tool} statusline {account}")}, "hooks": hooks});
+    let mut settings = json!({"statusLine": {"type": "command", "command": format!("{} statusline {account}", shell_word(&tool))}, "hooks": hooks});
     if Config::load().style_for(account).ultracode {
         settings["ultracode"] = json!(true);
         settings["enableWorkflows"] = json!(true); // off by default on Pro, and Ultracode needs it
@@ -1385,15 +1408,52 @@ pub fn open_console(args: &[String], project: &str, account: Option<&Account>) -
     Ok((window, child))
 }
 
-/// Stops a program and everything it started. Windows doesn't do the second part by itself.
+/// Stops a program and everything it started. The system doesn't do the second part by itself.
+#[cfg(windows)]
 pub fn stop_all_of(process: u32) {
-    if cfg!(windows) {
-        let _ = quiet("taskkill")
-            .args(["/F", "/T", "/PID", &process.to_string()])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+    let _ =
+        quiet("taskkill").args(["/F", "/T", "/PID", &process.to_string()]).stdout(Stdio::null()).stderr(Stdio::null()).status();
+}
+
+#[cfg(unix)]
+pub fn stop_all_of(process: u32) {
+    let listed = quiet("/bin/ps").args(["-axo", "pid=,ppid="]).stdin(Stdio::null()).stderr(Stdio::null()).output();
+    let listed = listed.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+    for one in family(process, &listed) {
+        // SAFETY: this only sends a signal. 0 and 1 are never in the list.
+        unsafe { libc::kill(one as libc::pid_t, libc::SIGKILL) };
     }
+}
+
+/// A process and everything below it, parents first, from lines of "pid parent".
+#[cfg(any(unix, test))]
+fn family(process: u32, listed: &str) -> Vec<u32> {
+    let pairs: Vec<(u32, u32)> = listed
+        .lines()
+        .filter_map(|l| {
+            let mut numbers = l.split_whitespace().map(str::parse);
+            Some((numbers.next()?.ok()?, numbers.next()?.ok()?))
+        })
+        .collect();
+    let mut all: Vec<u32> = Some(process).filter(|p| *p > 1).into_iter().collect();
+    let mut at = 0;
+    while at < all.len() {
+        for (one, parent) in &pairs {
+            if *parent == all[at] && !all.contains(one) {
+                all.push(*one);
+            }
+        }
+        at += 1;
+    }
+    all
+}
+
+#[test]
+fn a_process_family_is_found_without_strangers() {
+    let listed = "  1 0\n 10 1\n 11 10\n 12 11\n 13 1\n 14 10\nbad line\n";
+    assert_eq!(family(10, listed), [10, 11, 14, 12]);
+    assert_eq!(family(13, listed), [13]);
+    assert!(family(1, listed).is_empty() && family(0, listed).is_empty());
 }
 
 pub fn stop_tree(child: &mut Child) {

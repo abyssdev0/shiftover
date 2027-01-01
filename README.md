@@ -6,7 +6,7 @@
 
 **Hand over your Claude Code work without starting again.**
 
-A small Windows app that shows how much of each limit you've used, moves work into a fresh chat with a short handover
+A small Windows and Mac app that shows how much of each limit you've used, moves work into a fresh chat with a short handover
 sheet, and lets Claude pass jobs to ChatGPT, Gemini, other AI tools or models running on your own PC.
 
 [Download](../../releases) · [Get started](#get-started) · [Local models](#local-models) · [Other AI helpers](#other-ai-helpers) · [Report a problem](../../issues)
@@ -35,7 +35,7 @@ sheet, and lets Claude pass jobs to ChatGPT, Gemini, other AI tools or models ru
   account can have its own settings, picked on its own page or on the Overview, where **Change** shows the buttons.
 - **Compact at.** Choose Default, 200k, 400k, 600k or 1M tokens under Model. Default keeps Claude Code’s settings.
   The selection applies when you open or continue a chat. Claude may summarize it before an automatic handover triggers.
-- **Alerts.** A Windows notification and sound when an account is nearly full, and again when it runs out.
+- **Alerts.** A notification and sound when an account is nearly full, and again when it runs out.
 - **Dash.** Watch several Claude, ChatGPT and other terminals on one screen, and type into any of them.
 - **Themes.** Nine colour themes, each with a light and a dark version.
 - **Live activity.** See which tasks are done, in progress and up next, and which chat needs you.
@@ -47,7 +47,29 @@ sheet, and lets Claude pass jobs to ChatGPT, Gemini, other AI tools or models ru
 
 ## Get started
 
-You need Windows and [Claude Code](https://code.claude.com/docs) already installed.
+You need Windows or macOS 11 or newer, and [Claude Code](https://code.claude.com/docs) already installed.
+
+### On a Mac
+
+> **The Mac version is new and hasn't been fully tested.** It passes its automatic tests and opens on a Mac, but nobody has used it
+> with real Claude Code chats yet, and it hasn't run on an Intel Mac. Expect rough edges, and please
+> [report problems](../../issues).
+
+1. Download `Shiftover-mac.zip` from [Releases](../../releases), open it, and move **Shiftover** to your Applications folder. It
+   runs on Apple silicon and Intel Macs.
+2. Open it. The app isn't signed with Apple, so macOS blocks it the first time. Go to **System Settings > Privacy & Security**
+   and press **Open Anyway**. You only do this once.
+3. Choose a project, then press **Fresh chat** on an account.
+
+Everything below works the same on a Mac, with these differences:
+
+- Copy and paste with Cmd+C and Cmd+V. Ctrl+C always interrupts.
+- Cmd+Left and Cmd+Right go to the start and end of the line, and Cmd+Backspace deletes back to the start.
+- Settings and logs are in `~/Library/Application Support/Shiftover`.
+- Clicking a notification doesn't bring Shiftover to the front.
+- macOS asks before Shiftover reaches AI models on your network, or folders such as Documents. Press **Allow** if you want that.
+
+### On Windows
 
 1. Download `Shiftover.exe` from [Releases](../../releases) and put it in a folder with no spaces in its path, such
    as `C:\Shiftover`. Keep it there while chats are open. The app runs its hooks and helpers from that same file.
@@ -102,7 +124,7 @@ Dash only names those while they run.
 
 ### Themes
 
-Pick light, dark or **Match Windows**, and a colour theme, under **Settings > Appearance**.
+Pick light, dark or **Match Windows** (**Match macOS** on a Mac), and a colour theme, under **Settings > Appearance**.
 
 ### Handing over
 
@@ -161,13 +183,13 @@ Then ask Claude something like *"Get Ollama to summarise this project."* Local m
 ## Other AI helpers
 
 Go to **Settings > Add another helper AI** and pick one. If its tool is missing, the helper's page shows the install command.
-Run it in PowerShell, restart Shiftover, then open the helper's page and press **Open** to sign in.
+Run it in PowerShell, or Terminal on a Mac, restart Shiftover, then open the helper's page and press **Open** to sign in.
 
 | Helper | Work is sent to | Install command |
 | --- | --- | --- |
 | ChatGPT (`codex`) | OpenAI | `npm install -g @openai/codex` |
 | Gemini (`gemini`) | Google | `npm install -g @google/gemini-cli` |
-| Grok (`grok`) | xAI | `irm https://x.ai/cli/install.ps1 \| iex` |
+| Grok (`grok`) | xAI | `irm https://x.ai/cli/install.ps1 \| iex`<br>Mac: `curl -fsSL https://x.ai/cli/install.sh \| bash` |
 | Copilot (`copilot`) | GitHub | `npm install -g @github/copilot` |
 | Qwen (`qwen`) | The provider you sign in to | `npm install -g @qwen-code/qwen-code` |
 | Mistral (`vibe`) | Mistral | `uv tool install --python 3.14 mistral-vibe` |
@@ -206,12 +228,14 @@ yourself, under **Settings > Updates**.
 - **Anything else:** look in `%LOCALAPPDATA%\Shiftover\errors.log`, then [open an issue](../../issues).
 
 To remove Shiftover, delete its folder and `%LOCALAPPDATA%\Shiftover`. Its notification name is one registry key,
-`HKEY_CURRENT_USER\Software\Classes\AppUserModelId\Shiftover`, which you can delete too.
+`HKEY_CURRENT_USER\Software\Classes\AppUserModelId\Shiftover`, which you can delete too. On a Mac, delete the app and
+`~/Library/Application Support/Shiftover`.
 
 ## Build it yourself
 
 Install [Rust](https://rustup.rs) and Microsoft's C++ Build Tools, then run `cargo build --release --locked`.
-The standalone app is `target\release\shiftover.exe`. [CONTRIBUTING.md](CONTRIBUTING.md) explains how the code is laid out.
+The standalone app is `target\release\shiftover.exe`. On a Mac, install Rust and run `xcode-select --install`, then
+`./packaging/package-mac.sh`. It makes `dist/Shiftover.app`. [CONTRIBUTING.md](CONTRIBUTING.md) explains how the code is laid out.
 
 ## Licence
 

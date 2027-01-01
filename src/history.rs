@@ -38,7 +38,7 @@ pub fn same_folder(a: &str, b: &str) -> bool {
     let tidy = |p: &str| {
         let p = p.replace('\\', "/");
         let p = p.trim_end_matches('/').to_owned();
-        if cfg!(windows) { p.to_lowercase() } else { p }
+        if cfg!(any(windows, target_os = "macos")) { p.to_lowercase() } else { p }
     };
     tidy(a) == tidy(b)
 }

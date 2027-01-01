@@ -204,8 +204,15 @@ fn explorer(how: &str, path: &Path) {
     }
     #[cfg(not(windows))]
     {
-        let shown = if how.is_empty() { path } else { path.parent().unwrap_or(path) };
-        let _ = std::process::Command::new("xdg-open").arg(shown).spawn();
+        let mut command;
+        if cfg!(target_os = "macos") {
+            command = std::process::Command::new("/usr/bin/open");
+            command.args((!how.is_empty()).then_some("-R")).arg(path);
+        } else {
+            command = std::process::Command::new("xdg-open");
+            command.arg(if how.is_empty() { path } else { path.parent().unwrap_or(path) });
+        }
+        std::thread::spawn(move || command.status());
     }
 }
 

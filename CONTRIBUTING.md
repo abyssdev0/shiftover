@@ -24,7 +24,8 @@ Build the standalone app with `cargo build --locked`. The same binary runs the U
 | `src/themes.rs` | Colour themes |
 | `src/gallery.rs` | Picture previews and the large view |
 | `src/reopen.rs` | Brings open tabs back after **Restart now** |
-| `src/notify.rs` | Windows notifications |
+| `src/notify.rs` | Windows and Mac notifications |
+| `src/mac.rs` | What only a Mac needs: PATH, Cmd+Q and running in the background |
 | `src/update.rs` | Finds, checks and installs a newer version |
 | `src/lib.rs` | Accounts, usage, tracking, launching and handover |
 | `src/history.rs` | Finds the chats Claude Code has saved |

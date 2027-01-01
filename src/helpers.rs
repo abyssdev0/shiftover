@@ -64,7 +64,11 @@ pub const TOOLS: [Tool; 7] = [
         name: "Grok",
         maker: "xAI",
         program: "grok",
-        install: "irm https://x.ai/cli/install.ps1 | iex",
+        install: if cfg!(windows) {
+            "irm https://x.ai/cli/install.ps1 | iex"
+        } else {
+            "curl -fsSL https://x.ai/cli/install.sh | bash"
+        },
         task: Task::File,
         run: [
             &["--no-auto-update", "--tools", "read_file,grep,list_dir", "--prompt-file"],
