@@ -1,5 +1,9 @@
 # Changelog
 
+## Not released yet
+
+- Shiftover runs on Linux, with the same pages and features as on Windows. It's new and not fully tested yet
+
 ## 1.0.0-beta.5
 
 - **Restart now** opens your terminals again after an update, each with its own chat. Helpers start a new chat. This works from

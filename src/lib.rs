@@ -1,6 +1,8 @@
 //! State, usage, launching and handover logic. No interface code in here.
 pub mod helpers;
 pub mod history;
+#[cfg(target_os = "linux")]
+pub mod linux;
 pub mod local;
 pub mod pictures;
 pub mod update;
@@ -12,7 +14,7 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub type Res<T> = Result<T, String>;
@@ -37,10 +39,18 @@ pub fn home() -> PathBuf {
     std::env::home_dir().unwrap_or_default()
 }
 
+/// This program's own file. Remembered from the first call, because Linux reports another name once an update replaces it.
+pub fn my_exe() -> Res<PathBuf> {
+    static EXE: OnceLock<Res<PathBuf>> = OnceLock::new();
+    EXE.get_or_init(|| std::env::current_exe().map_err(|e| e.to_string())).clone()
+}
+
 pub fn data_dir() -> PathBuf {
-    let base = std::env::var_os("SHIFTOVER_HOME").map(PathBuf::from).unwrap_or_else(|| {
-        std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(|| home().join(".local/share")).join("Shiftover")
-    });
+    #[cfg(target_os = "linux")]
+    let usual = linux::user_data;
+    #[cfg(not(target_os = "linux"))]
+    let usual = || std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(|| home().join(".local/share"));
+    let base = std::env::var_os("SHIFTOVER_HOME").map(PathBuf::from).unwrap_or_else(|| usual().join("Shiftover"));
     for sub in ["sessions", "jobs", "handovers"] {
         let _ = fs::create_dir_all(base.join(sub));
     }
@@ -1054,7 +1064,9 @@ fn behind_utc() -> Option<f64> {
         let minutes: u32 = key.get_value("ActiveTimeBias").ok()?;
         Some(f64::from(minutes as i32) * 60.0)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    return linux::behind_utc();
+    #[cfg(not(any(windows, target_os = "linux")))]
     None
 }
 
@@ -1194,10 +1206,14 @@ pub fn find_program(name: &str) -> Res<PathBuf> {
     // Windows: npm also installs a file with no ending, which is a Unix script and can't be started.
     let complete = [".exe", ".cmd", ".bat", ".com"].iter().any(|e| name.to_ascii_lowercase().ends_with(e));
     let endings: &[&str] = if cfg!(windows) && !complete { &[".exe", ".cmd", ".bat"] } else { &[""] };
+    #[cfg(target_os = "linux")]
+    let usable = linux::can_run;
+    #[cfg(not(target_os = "linux"))]
+    let usable = Path::is_file;
     let paths = std::env::var_os("PATH").unwrap_or_default();
     std::env::split_paths(&paths)
         .flat_map(|dir| endings.iter().map(move |e| dir.join(format!("{name}{e}"))))
-        .find(|p| p.is_absolute() && p.is_file())
+        .find(|p| p.is_absolute() && usable(p))
         .ok_or_else(|| format!("Couldn't find \"{name}\". Is it installed?"))
 }
 
@@ -1245,10 +1261,11 @@ pub fn interactive_command(exe: &str, helper: &str) -> portable_pty::CommandBuil
 
 /// Claude runs this same executable with a mode and account instead of opening the window.
 pub fn tool_path() -> Res<String> {
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let exe = my_exe()?;
     let shown = exe.to_string_lossy().replace('\\', "/");
     if shown.contains(' ') {
-        return Err("Move the Shiftover folder somewhere without spaces in its path, such as C:\\Shiftover.".into());
+        let such_as = if cfg!(windows) { "C:\\Shiftover" } else { "~/Shiftover" };
+        return Err(format!("Move the Shiftover folder somewhere without spaces in its path, such as {such_as}."));
     }
     Ok(shown)
 }
@@ -1385,7 +1402,7 @@ pub fn open_console(args: &[String], project: &str, account: Option<&Account>) -
     Ok((window, child))
 }
 
-/// Stops a program and everything it started. Windows doesn't do the second part by itself.
+/// Stops a program and everything it started. Neither system does the second part by itself.
 pub fn stop_all_of(process: u32) {
     if cfg!(windows) {
         let _ = quiet("taskkill")
@@ -1394,6 +1411,8 @@ pub fn stop_all_of(process: u32) {
             .stderr(Stdio::null())
             .status();
     }
+    #[cfg(target_os = "linux")]
+    linux::stop_all_of(process);
 }
 
 pub fn stop_tree(child: &mut Child) {

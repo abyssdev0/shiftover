@@ -516,11 +516,14 @@ fn a_chat_from_outside_the_app_stays_handed_over() {
     assert!(handed_over(&load_sessions(1e6, T + 100.0)).contains("never-tracked"));
 }
 
-#[cfg(windows)]
 #[test]
 fn an_answer_survives_a_program_left_running() {
-    let mut command = quiet("cmd");
-    command.args(["/c", "echo answer& start /b ping -n 12 127.0.0.1"]);
+    let mut command = quiet(if cfg!(windows) { "cmd" } else { "sh" });
+    command.args(if cfg!(windows) {
+        ["/c", "echo answer& start /b ping -n 12 127.0.0.1"]
+    } else {
+        ["-c", "echo answer; sleep 12 &"]
+    });
     let done = run_with_input(command, "", || true).unwrap();
     assert!(done.ok && done.out.contains("answer"));
 }
@@ -777,12 +780,18 @@ fn a_program_reports_how_much_it_printed() {
 fn a_terminal_can_open_in_any_saved_project() {
     setup();
     let mut config = Config::load();
-    config.project = r"C:\work\app".into();
-    config.projects = [r"C:\work\site\", r"c:\work\APP", r"D:\old\app"].map(String::from).to_vec();
+    // Only Windows treats two spellings in different case as one folder.
+    let [project, saved @ ..] = if cfg!(windows) {
+        [r"C:\work\app", r"C:\work\site\", r"c:\work\APP", r"D:\old\app"]
+    } else {
+        ["/work/app", "/work/site/", "/work/app/", "/old/app"]
+    };
+    config.project = project.into();
+    config.projects = saved.map(String::from).to_vec();
     let places = config.places();
     let names: Vec<_> = places.iter().map(|p| p.0.as_str()).collect();
     assert_eq!(names, ["app in work (default)", "site", "app in old"]);
-    assert_eq!(places[2].1, r"D:\old\app");
+    assert_eq!(places[2].1, saved[2]);
     config.project.clear();
     config.projects.clear();
     assert!(config.places().is_empty());
@@ -832,10 +841,10 @@ fn garbled_bytes_do_not_end_a_log_or_the_helper_server() {
 #[test]
 fn only_a_newer_release_with_a_checksum_is_offered() {
     let release = |tag: &str, edit: &dyn Fn(&mut Value)| {
-        let from = format!("{}/download/{tag}/Shiftover.exe", update::PAGE);
+        let from = format!("{}/download/{tag}/{}", update::PAGE, update::file_name());
         let mut one = json!({"tag_name": tag, "draft": false, "assets": [
             {"name": "SHA256SUMS.txt"},
-            {"name": "Shiftover.exe", "browser_download_url": from, "digest": format!("sha256:{}", "aB".repeat(32))}]});
+            {"name": update::file_name(), "browser_download_url": from, "digest": format!("sha256:{}", "aB".repeat(32))}]});
         edit(&mut one);
         one
     };

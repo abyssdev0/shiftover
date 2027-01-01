@@ -4,7 +4,7 @@ Thanks for helping. For anything bigger than a small fix, open an issue first so
 
 ## Set up
 
-Install [Rust](https://rustup.rs) and Microsoft's C++ Build Tools, then:
+Install [Rust](https://rustup.rs) and Microsoft's C++ Build Tools, or a C compiler on Linux, then:
 
 ```
 cargo run --bin shiftover
@@ -24,7 +24,8 @@ Build the standalone app with `cargo build --locked`. The same binary runs the U
 | `src/themes.rs` | Colour themes |
 | `src/gallery.rs` | Picture previews and the large view |
 | `src/reopen.rs` | Brings open tabs back after **Restart now** |
-| `src/notify.rs` | Windows notifications |
+| `src/notify.rs` | Desktop notifications |
+| `src/linux.rs` | What only Linux needs: ending process trees, finding programs, the app menu entry |
 | `src/update.rs` | Finds, checks and installs a newer version |
 | `src/lib.rs` | Accounts, usage, tracking, launching and handover |
 | `src/history.rs` | Finds the chats Claude Code has saved |

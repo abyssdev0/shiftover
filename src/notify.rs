@@ -1,4 +1,4 @@
-//! Windows notifications.
+//! Desktop notifications.
 use eframe::egui;
 
 #[cfg(windows)]
@@ -30,7 +30,38 @@ pub fn show(title: &str, body: &str, ctx: &egui::Context) {
     });
 }
 
-#[cfg(not(windows))]
+/// Uses the desktop's own `notify-send`. Older ones can't say when they're clicked, so those are asked again without that.
+#[cfg(target_os = "linux")]
+pub fn show(title: &str, body: &str, ctx: &egui::Context) {
+    let plain = |words: &str| words.replace('&', "&amp;").replace('<', "&lt;");
+    let (title, body, ctx) = (title.to_owned(), plain(body), ctx.clone());
+    std::thread::spawn(move || {
+        let send = |more: &[&str]| {
+            let mut command = std::process::Command::new("notify-send");
+            command.args(["--app-name=Shiftover", "--icon=shiftover", "--hint=string:desktop-entry:shiftover"]);
+            command.args(["--hint=string:sound-name:message-new-instant"]).args(more).args(["--", &title, &body]);
+            command.stdin(std::process::Stdio::null()).output().map_err(|e| e.to_string()).and_then(|done| {
+                let words = |out: &[u8]| String::from_utf8_lossy(out).trim().to_owned();
+                if done.status.success() { Ok(words(&done.stdout)) } else { Err(words(&done.stderr)) }
+            })
+        };
+        match send(&["--action=default=Open"]).or_else(|_| send(&[])) {
+            Ok(pressed) if pressed == "default" => {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                ctx.request_repaint();
+            }
+            Ok(_) => {}
+            Err(error) => {
+                shiftover::log_error(&format!("notification: {error}"));
+                ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Critical));
+                ctx.request_repaint();
+            }
+        }
+    });
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 pub fn show(title: &str, _body: &str, ctx: &egui::Context) {
     shiftover::log_error(&format!("notification: {title}"));
     ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Critical));

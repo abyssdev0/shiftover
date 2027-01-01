@@ -45,7 +45,7 @@ fn size(rows: u16, cols: u16) -> PtySize {
 
 fn command(args: &[String], project: &str, account: Option<&Account>, window: &str) -> CommandBuilder {
     let mut cmd = match args {
-        [exe, mode, helper] if mode == "interactive" && std::env::current_exe().is_ok_and(|p| p == std::path::Path::new(exe)) => {
+        [exe, mode, helper] if mode == "interactive" && my_exe().is_ok_and(|p| p == std::path::Path::new(exe)) => {
             interactive_command(exe, helper)
         }
         _ => {
@@ -174,6 +174,10 @@ impl Terminal {
             }
             let _ = killer.kill();
             drop(master);
+            #[cfg(target_os = "linux")]
+            if let Some(process) = process {
+                linux::reap(process);
+            }
         });
         if let Ok(mut closing) = CLOSING.lock() {
             closing.retain(|c| !c.is_finished());
@@ -583,7 +587,6 @@ mod tests {
         assert_eq!(p.screen().cell(0, 0).unwrap().fgcolor(), vt100::Color::Idx(2));
     }
 
-    #[cfg(windows)]
     #[test]
     fn console_fixture() {
         // Only when the test below starts it. The variable alone is also set when tests run inside a Shiftover tab.
@@ -596,7 +599,6 @@ mod tests {
         println!("answer={}", line.trim().to_uppercase());
     }
 
-    #[cfg(windows)]
     fn wait(term: &Terminal, words: &str) {
         for _ in 0..400 {
             if term.words(true).contains(words) {
@@ -607,9 +609,8 @@ mod tests {
         panic!("missing {words}: {}", term.words(true));
     }
 
-    #[cfg(windows)]
     #[test]
-    fn windows_terminal_reads_and_writes() {
+    fn a_terminal_reads_and_writes() {
         let exe = std::env::current_exe().unwrap();
         let args = [exe.display().to_string(), "--exact".into(), "terminal::tests::console_fixture".into(), "--nocapture".into()];
         let (_, mut term) =
@@ -631,19 +632,29 @@ mod tests {
     }
 
     /// Closing a tab has to end what its program started too, and let go of the thread and memory behind it.
-    #[cfg(windows)]
     #[test]
     fn closing_ends_everything_and_lets_go() {
         let folder = std::env::temp_dir().display().to_string();
-        let args = ["cmd.exe", "/c", "ping -n 60 127.0.0.1"].map(str::to_owned);
-        let mut screens = vec![];
+        let args = if cfg!(windows) {
+            ["cmd.exe", "/c", "ping -n 60 127.0.0.1"]
+        } else {
+            ["sh", "-c", "sleep 60 & echo 127.0.0.1; sleep 60; true"]
+        };
+        let args = args.map(str::to_owned);
+        let (mut screens, mut programs) = (vec![], vec![]);
         for _ in 0..5 {
             let (_, term) = Terminal::spawn(egui::Context::default(), "test", &args, &folder, None, None).unwrap();
             wait(&term, "127.0.0.1");
             screens.push(Arc::downgrade(&term.screen));
+            programs.extend(term.child.process_id());
         }
         finish();
         std::thread::sleep(Duration::from_millis(500));
         assert!(screens.iter().all(|s| s.upgrade().is_none()), "a closed tab is still in memory");
+        assert_eq!(programs.len(), 5);
+        #[cfg(target_os = "linux")]
+        for process in programs {
+            assert!(!std::path::Path::new(&format!("/proc/{process}")).exists(), "a closed tab is still in the process list");
+        }
     }
 }

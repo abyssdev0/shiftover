@@ -2173,6 +2173,7 @@ version = "1.0.0-beta.5"
 dependencies = [
  "eframe",
  "image",
+ "libc",
  "portable-pty",
  "rfd",
  "serde_json",

@@ -6,7 +6,19 @@ on:
 permissions:
   contents: write
 jobs:
+  linux:
+    runs-on: ubuntu-22.04 # the oldest one, so the app also runs on older systems
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo test --locked
+      - run: cargo build --release --locked
+      - run: ./packaging/package.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Shiftover-linux
+          path: dist
   windows:
+    needs: linux
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -14,6 +26,10 @@ jobs:
       - run: cargo build --release --locked
       - run: ./packaging/package.ps1
         shell: pwsh
+      - uses: actions/download-artifact@v4
+        with:
+          name: Shiftover-linux
+          path: dist
       - name: Create a draft release
         shell: pwsh
         env:
@@ -22,7 +38,7 @@ jobs:
         run: |
           $extra = @()
           if ($env:TAG.Contains("-")) { $extra += "--prerelease" }
-          $notes = @("Unofficial Windows-only beta. Download Shiftover.exe and save it in a path without spaces. The unsigned app may show an unknown publisher warning.", "", "Grok, Copilot, Qwen, Mistral and OpenCode have not been tested on real tasks.", "")
+          $notes = @("Unofficial beta for Windows and Linux. On Windows, download Shiftover.exe and save it in a path without spaces. The unsigned app may show an unknown publisher warning. On Linux, download Shiftover-linux-x86_64, make it executable and run it with --install.", "", "Grok, Copilot, Qwen, Mistral and OpenCode have not been tested on real tasks.", "")
           $notes + (Get-Content CHANGELOG.md | Select-Object -Skip 2) | Set-Content dist/notes.md -Encoding utf8
-          gh release create $env:TAG dist/Shiftover.exe dist/SHA256SUMS.txt --draft --notes-file dist/notes.md --title "Shiftover $env:TAG" @extra
+          gh release create $env:TAG dist/Shiftover.exe dist/SHA256SUMS.txt dist/Shiftover-linux-x86_64 dist/SHA256SUMS-linux.txt --draft --notes-file dist/notes.md --title "Shiftover $env:TAG" @extra
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

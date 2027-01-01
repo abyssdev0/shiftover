@@ -349,8 +349,26 @@ pub fn run() {
     if args.len() == 2 && args[1] == "--version" {
         return println!("{}", update::VERSION);
     }
+    #[cfg(target_os = "linux")]
+    if let [_, what] = args.as_slice()
+        && let Some(done) = match what.as_str() {
+            "--install" => Some(linux::install()),
+            "--uninstall" => Some(linux::uninstall()),
+            _ => None,
+        }
+    {
+        match done {
+            Ok(words) => return println!("{words}"),
+            Err(error) => {
+                eprintln!("{error}");
+                std::process::exit(1)
+            }
+        }
+    }
     let [_, mode, account] = args.as_slice() else { return eprintln!("This is part of Shiftover. Start shiftover instead.") };
-    #[cfg(windows)]
+    #[cfg(target_os = "linux")]
+    use linux::end_helpers_with_me;
+    #[cfg(any(windows, target_os = "linux"))]
     if matches!(mode.as_str(), "helpers" | "interactive") {
         end_helpers_with_me();
     }
