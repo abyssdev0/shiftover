@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Shiftover for Mac, for Apple silicon and Intel, with the same pages, terminals, helpers, handovers and updates
+- Shiftover for Mac, for Apple silicon and Intel, with the same pages, terminals, helpers, handovers and updates. It's new and not fully tested yet
 
 ## 1.0.0-beta.5
 

@@ -51,6 +51,10 @@ You need Windows or macOS 11 or newer, and [Claude Code](https://code.claude.com
 
 ### On a Mac
 
+> **The Mac version is new and hasn't been fully tested.** It passes its automatic tests and opens on a Mac, but nobody has used it
+> with real Claude Code chats yet, and it hasn't run on an Intel Mac. Expect rough edges, and please
+> [report problems](../../issues).
+
 1. Download `Shiftover-mac.zip` from [Releases](../../releases), open it, and move **Shiftover** to your Applications folder. It
    runs on Apple silicon and Intel Macs.
 2. Open it. The app isn't signed with Apple, so macOS blocks it the first time. Go to **System Settings > Privacy & Security**
