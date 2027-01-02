@@ -1,9 +1,6 @@
-//! Brings the open tabs back after **Restart now**.
+//! Brings the open tabs back the next time the app opens.
 use super::*;
 use std::path::Path;
-
-/// A list older than this is left alone, because its chats may be open somewhere else by now.
-const FRESH: f64 = 600.0;
 
 #[derive(Clone, Debug, PartialEq)]
 struct Saved {
@@ -44,7 +41,7 @@ fn view_from(kind: &str, id: &str) -> View {
     }
 }
 
-fn write(path: &Path, tabs: &[Saved], view: &View, at: f64) -> Res<()> {
+fn write(path: &Path, tabs: &[Saved], view: &View) -> Res<()> {
     let tabs: Vec<_> = tabs
         .iter()
         .map(|t| {
@@ -53,16 +50,13 @@ fn write(path: &Path, tabs: &[Saved], view: &View, at: f64) -> Res<()> {
         })
         .collect();
     let (kind, id) = view_parts(view);
-    write_json(path, &json!({"at": at, "view": kind, "view_id": id, "tabs": tabs}))
+    write_json(path, &json!({"view": kind, "view_id": id, "tabs": tabs}))
 }
 
 /// Reads the list once. It's removed first, so a tab that crashes the app can't do it at every start.
-fn take(path: &Path, at: f64) -> Option<(Vec<Saved>, View)> {
+fn take(path: &Path) -> Option<(Vec<Saved>, View)> {
     let saved = read_json(path)?;
     std::fs::remove_file(path).ok()?;
-    if !(0.0..FRESH).contains(&(at - num(&saved, "at"))) {
-        return None;
-    }
     let tabs = list(&saved, "tabs").iter().map(|t| Saved {
         owner: text(t, "owner").into(),
         helper: t["helper"] == true,
@@ -107,12 +101,12 @@ impl App {
                 }
             })
             .collect();
-        write(&file(), &tabs, &self.view, now())
+        write(&file(), &tabs, &self.view)
     }
 
-    /// Opens the tabs that were open before a restart, each with its own chat.
+    /// Opens the tabs that were open when the app closed, each with its own chat.
     pub(super) fn bring_back_tabs(&mut self) {
-        let Some((tabs, view)) = take(&file(), now()) else { return };
+        let Some((tabs, view)) = take(&file()) else { return };
         let mut chosen = vec![];
         for tab in tabs {
             self.reveal_tab = None;
@@ -151,7 +145,7 @@ impl App {
 }
 
 #[test]
-fn open_tabs_come_back_once_after_a_restart() {
+fn open_tabs_come_back_once() {
     let path = std::env::temp_dir().join(format!("shiftover-reopen-{}.json", unique()));
     let tab = |owner: &str, helper, chosen| Saved {
         owner: owner.into(),
@@ -164,12 +158,11 @@ fn open_tabs_come_back_once_after_a_restart() {
         hidden: !chosen,
     };
     let tabs = vec![tab("one", false, false), tab("one", false, true), tab("codex", true, true)];
-    for view in [View::Dash, View::Overview, View::Projects, View::Settings, View::Account("one".into())] {
-        write(&path, &tabs, &view, 1000.0).unwrap();
-        assert_eq!(take(&path, 1005.0), Some((tabs.clone(), view)));
-        assert_eq!(take(&path, 1005.0), None, "only once");
+    for view in
+        [View::Dash, View::Overview, View::Projects, View::Settings, View::Account("one".into()), View::Helper("codex".into())]
+    {
+        write(&path, &tabs, &view).unwrap();
+        assert_eq!(take(&path), Some((tabs.clone(), view)));
+        assert_eq!(take(&path), None, "only once");
     }
-    write(&path, &tabs, &View::Helper("codex".into()), 1000.0).unwrap();
-    assert_eq!(take(&path, 1000.0 + FRESH), None, "an old list is left alone");
-    assert!(!path.exists());
 }

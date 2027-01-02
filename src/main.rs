@@ -2460,7 +2460,7 @@ impl eframe::App for App {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.ask(
                 "Quit Shiftover?",
-                "Closing the app stops all open in-app terminals and their running tasks.".into(),
+                "Closing the app stops all open in-app terminals and their running tasks. The terminals and their chats open again next time.".into(),
                 "Quit",
                 Action::Quit,
             );
@@ -2515,9 +2515,7 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
-        if self.restart
-            && let Err(error) = self.remember_tabs()
-        {
+        if let Err(error) = self.remember_tabs() {
             log_error(&format!("remember tabs: {error}"));
         }
         self.windows.clear();

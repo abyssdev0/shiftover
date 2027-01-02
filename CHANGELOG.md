@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Your open terminals come back when you close Shiftover and open it again, not only after **Restart now**
 - Shiftover for Mac, for Apple silicon and Intel, with the same pages, terminals, helpers, handovers and updates. It's new and not
   fully tested yet
 - Shiftover for Linux, with the same pages and features as on Windows. It's new and not fully tested yet

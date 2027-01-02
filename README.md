@@ -131,7 +131,7 @@ network paths.
 
 New chats, continued chats and handovers open inside Shiftover. External sessions stay in their original windows.
 Each session has its own ×. Closing a live tab asks first, and also ends what the tab
-started, except a program that detached itself, such as a web browser. Finished tabs keep their output until dismissed. Quitting Shiftover closes its live terminals.
+started, except a program that detached itself, such as a web browser. Finished tabs keep their output until dismissed. Quitting Shiftover stops its live terminals. They open again next time, each with its own chat. Helpers start a new chat.
 [Other AI helpers](#other-ai-helpers) need their own command-line tools. Local and custom helpers accept independent tasks, one per line.
 
 ### Dash
