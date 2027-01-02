@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.0.0-beta.6
 
 - Your open terminals come back when you close Shiftover and open it again, not only after **Restart now**
 - Shiftover for Mac, for Apple silicon and Intel, with the same pages, terminals, helpers, handovers and updates. It's new and not
