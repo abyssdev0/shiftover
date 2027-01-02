@@ -4,9 +4,12 @@ mod dash;
 mod gallery;
 mod notify;
 mod reopen;
+mod settings_page;
 mod terminal;
 mod themes;
 mod tool;
+mod usage_page;
+mod watch;
 mod workspace;
 
 use eframe::egui::{
@@ -106,6 +109,8 @@ fn paint_window(ctx: &egui::Context) {
     }
 }
 
+const HANDOVER_WAIT: &str = "Handover waits for this turn to end";
+
 fn plain(text: impl Into<String>, size: f32, colour: Color32) -> RichText {
     RichText::new(text).size(size).color(colour)
 }
@@ -178,6 +183,21 @@ fn ago(seconds: f64) -> String {
     if seconds < 60.0 { "now".into() } else { format!("{} ago", span(seconds)) }
 }
 
+/// When the week resets, in the longest form that fits beside the percentage.
+fn week_note(when: &str, left: &str, fits: impl Fn(&str) -> bool) -> String {
+    let forms = [format!("resets {when} ({left})"), format!("resets {when}"), when.to_owned()];
+    forms.into_iter().find(|s| fits(s)).unwrap_or_else(|| format!("in {left}"))
+}
+
+#[test]
+fn week_note_fits_its_space() {
+    let note = |room| week_note("Tue 5 Jan, 2:13am", "2d 21h", |s| s.len() <= room);
+    assert_eq!(note(40), "resets Tue 5 Jan, 2:13am (2d 21h)");
+    assert_eq!(note(30), "resets Tue 5 Jan, 2:13am");
+    assert_eq!(note(20), "Tue 5 Jan, 2:13am");
+    assert_eq!(note(10), "in 2d 21h");
+}
+
 fn usage_line(ui: &mut Ui, label: &str, window: Option<Window>, colour: Color32, warn: f64, big: bool, at: f64) {
     let look = look(ui);
     let percent = window.map_or("--".into(), |w| format!("{:.0}%", w.used));
@@ -196,8 +216,16 @@ fn usage_line(ui: &mut Ui, label: &str, window: Option<Window>, colour: Color32,
             ui.label(bold(&percent, 15.0, look.ink));
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let (week, roomy) = (label == "Week", ui.available_width() > 200.0);
             let note = match window {
+                Some(w) if w.resets > 0.0 && week => {
+                    let font = egui::FontId::proportional(12.0);
+                    let wide = |s: &str| ui.painter().layout_no_wrap(s.into(), font.clone(), look.soft).size().x;
+                    week_note(&tokens::moment(w.resets), &span(w.resets - at), |s| wide(s) <= ui.available_width())
+                }
                 Some(w) if w.resets > 0.0 => format!("resets in {}", span(w.resets - at)),
+                // The 5 hours only start with a message, so there's no reset time yet.
+                Some(w) if w.used == 0.0 && !week => if roomy { "starts with your next message" } else { "not started" }.into(),
                 Some(w) if w.used == 0.0 => "ready".into(),
                 Some(_) => String::new(),
                 None => "no reading yet".into(),
@@ -249,9 +277,11 @@ enum View {
     Overview,
     Dash,
     Projects,
+    Usage,
     Project(String),
     Account(String),
     Helper(String),
+    Job(String),
     Settings,
 }
 
@@ -281,6 +311,7 @@ struct Snapshot {
     jobs: Vec<Value>,
     usage: HashMap<String, Usage>,
     codex: Usage,
+    defaults: Value,
     /// Chats that carry on somewhere else now.
     moved: HashSet<String>,
     background: Background,
@@ -336,6 +367,10 @@ struct App {
     config: Config,
     session_instructions: String,
     view: View,
+    watch: Option<watch::Watch>,
+    resumed: HashMap<String, String>,
+    stats: usage_page::Page,
+    section: settings_page::Section,
     /// The newest reading, until the window has taken it.
     shared: Arc<Mutex<Option<Snapshot>>>,
     snap: Snapshot,
@@ -348,6 +383,7 @@ struct App {
     reveal_tab: Option<String>,
     /// Terminals left out of the Dash.
     windows_off: HashSet<String>,
+    autosave: reopen::Autosave,
     details: bool,
     quitting: bool,
     ctx: egui::Context,
@@ -403,6 +439,7 @@ impl App {
         let shared = Arc::new(Mutex::new(None));
         let (writer, waker) = (shared.clone(), ctx.clone());
         std::thread::spawn(move || {
+            let mut defaults = Value::Null;
             let (mut codex, mut codex_at, mut logs) = (Usage::default(), 0.0, pictures::Logs::default());
             loop {
                 let at = now();
@@ -413,13 +450,15 @@ impl App {
                 let config = Config::load();
                 // Its logs are big, and the numbers in them only change after a reply.
                 if at - codex_at > 30.0 && config.helpers.iter().any(|h| h.kind == "codex") {
+                    defaults = jobs::defaults();
                     (codex, codex_at) = (codex_usage(None, at), at);
                 }
                 let usage = config.accounts.iter().map(|a| (a.id.clone(), account_usage(&a.id, &sessions, at))).collect();
                 let fresh = Snapshot {
                     usage,
                     jobs: load_jobs(at),
-                    codex,
+                    codex: codex.clone(),
+                    defaults: defaults.clone(),
                     moved,
                     background: background_chats(&config.accounts),
                     sessions: sessions.into_iter().filter(|s| at - num(s, "seen") < 86_400.0).collect(),
@@ -444,6 +483,10 @@ impl App {
             config,
             session_instructions: instructions(),
             view: View::Overview,
+            watch: None,
+            resumed: HashMap::new(),
+            stats: Default::default(),
+            section: Default::default(),
             shared,
             snap: Snapshot::default(),
             plans: HashMap::new(),
@@ -453,6 +496,7 @@ impl App {
             selected: HashMap::new(),
             reveal_tab: None,
             windows_off: HashSet::new(),
+            autosave: reopen::Autosave::new(),
             details: false,
             quitting: false,
             ctx: ctx.clone(),
@@ -521,7 +565,7 @@ impl App {
     }
 
     fn usage(&self, id: &str) -> Usage {
-        self.snap.usage.get(id).copied().unwrap_or_default()
+        self.snap.usage.get(id).cloned().unwrap_or_default()
     }
 
     fn refresh_usage(&mut self, account: &Account, ctx: &egui::Context) {
@@ -624,6 +668,14 @@ impl App {
         }
     }
 
+    fn skip_fresh(&self, id: &str) -> bool {
+        self.handled.contains(id) || !self.in_tab(id)
+    }
+
+    fn handover_waiting(&self, chat: &Value) -> bool {
+        fresh_waiting(&self.config, chat, &|id| self.used(id), &|id| self.skip_fresh(id))
+    }
+
     /// Whether a chat is on show in a tab that's still running.
     fn in_tab(&self, id: &str) -> bool {
         let chat = self.snap.sessions.iter().find(|s| text(s, "id") == id);
@@ -631,6 +683,7 @@ impl App {
     }
 
     fn close_window(&mut self, window: &str) -> bool {
+        self.resumed.retain(|_, tab| tab != window);
         let Some(mut term) = self.windows.remove(window) else { return false };
         if term.exited.is_some() {
             return true;
@@ -1089,7 +1142,7 @@ impl App {
         }
         let usage = &self.snap.usage;
         let before = self.told.clone();
-        let alerts = alerts_due(&self.config, &|id| usage.get(id).copied().unwrap_or_default(), &mut self.told, now());
+        let alerts = alerts_due(&self.config, &|id| usage.get(id).cloned().unwrap_or_default(), &mut self.told, now());
         for (title, body) in alerts {
             notify::show(&title, &body, ctx);
         }
@@ -1116,18 +1169,13 @@ impl App {
             }
         }
         if !self.busy && self.dialog.is_none() && self.offer().is_none() {
-            let due = fresh_due(
-                &self.config,
-                &self.snap.sessions,
-                &|id| self.used(id),
-                &|id| self.handled.contains(id) || !self.in_tab(id),
-                now(),
-            );
+            let due = fresh_due(&self.config, &self.snap.sessions, &|id| self.used(id), &|id| self.skip_fresh(id), now());
             if let Some(session) = due {
                 let same = self.config.accounts.iter().find(|a| a.id == text(&session, "account")).cloned();
                 self.request_handover(Some(session), same);
             }
         }
+        self.check_tabs();
         ctx.request_repaint_after(Duration::from_millis(1000));
     }
 
@@ -1304,6 +1352,7 @@ impl App {
         self.nav(ui, View::Overview, "Overview", "", None, false);
         self.nav(ui, View::Dash, "Dash", "", None, false);
         self.nav(ui, View::Projects, "Projects", "", None, false);
+        self.nav(ui, View::Usage, "Usage", "", None, false);
         let heading = |ui: &mut Ui, words: &str| {
             ui.add_space(12.0);
             ui.horizontal(|ui| {
@@ -1509,7 +1558,7 @@ impl App {
                         let state = self.state_of(&account.id);
                         ui.label(plain(state, 13.0, if state == "Needs you" { WARN } else { look.soft }));
                         ui.add_space(4.0);
-                        let usage = self.snap.usage.get(&account.id).copied().unwrap_or_default();
+                        let usage = self.snap.usage.get(&account.id).cloned().unwrap_or_default();
                         for (label, window) in [("Week", usage.week), ("5 hours", usage.five)] {
                             usage_line(ui, label, window, self.colour(&account.id), self.config.limit_at, false, at);
                         }
@@ -1795,7 +1844,7 @@ impl App {
             ui.label(plain(plan, 14., look(ui).soft));
         }
         self.banner(ui);
-        let (usage, at) = (self.snap.usage.get(id).copied().unwrap_or_default(), now());
+        let (usage, at) = (self.snap.usage.get(id).cloned().unwrap_or_default(), now());
         ui.columns(2, |columns| {
             for (ui, (label, window)) in columns.iter_mut().zip([("Week", usage.week), ("5 hours", usage.five)]) {
                 card(ui, |ui| usage_line(ui, label, window, self.colour(id), self.config.limit_at, true, at));
@@ -1810,8 +1859,7 @@ impl App {
 
     fn local_card(&mut self, ui: &mut Ui) {
         let look = look(ui);
-        card(ui, |ui| {
-            ui.label(bold("Connect local models", 16.0, look.ink));
+        settings_page::group(ui, "Connect local models", |ui| {
             ui.horizontal(|ui| {
                 ui.add(
                     egui::TextEdit::singleline(&mut self.address)
@@ -2040,6 +2088,9 @@ impl App {
                             detail += &format!(", chat {:.0}% full", num(&session, "context"));
                         }
                         ui.label(plain(detail, 12.5, look.soft));
+                        if self.handover_waiting(&session) {
+                            ui.label(plain(HANDOVER_WAIT, 12.5, look.soft));
+                        }
                     });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let (words, ink) = match text(&session, "state") {
@@ -2096,329 +2147,12 @@ impl App {
         if !jobs.is_empty() {
             card(ui, |ui| {
                 for job in &jobs {
-                    ui.horizontal(|ui| {
-                        task_mark(ui, text(job, "status"), accent());
-                        ui.vertical(|ui| {
-                            ui.spacing_mut().item_spacing.y = 2.0;
-                            ui.label(plain(clip(text(job, "title"), 80), 14.0, look.ink));
-                            let end = job["ended"].as_f64().unwrap_or(at);
-                            let took = if end - num(job, "started") < 60.0 {
-                                format!("{:.0}s", end - num(job, "started"))
-                            } else {
-                                span(end - num(job, "started"))
-                            };
-                            let model =
-                                if text(job, "model").is_empty() { String::new() } else { format!(" ({})", text(job, "model")) };
-                            let step = if text(job, "status") == "running" && !text(job, "doing").is_empty() {
-                                format!(", {}", text(job, "doing"))
-                            } else {
-                                String::new()
-                            };
-                            ui.label(plain(
-                                format!(
-                                    "{}{model}, asked by {}, {took}{step}",
-                                    self.name(text(job, "helper")),
-                                    self.name(text(job, "account"))
-                                ),
-                                12.5,
-                                look.soft,
-                            ));
-                        });
+                    watch::row(ui, job, &self.name(text(job, "helper")), &self.name(text(job, "account")), |ui| {
+                        self.job_buttons(ui, job)
                     });
                 }
             });
         }
-    }
-
-    fn settings(&mut self, ui: &mut Ui) {
-        self.title(ui, "Settings", "");
-        let look = look(ui);
-        card(ui, |ui| {
-            ui.label(bold("Claude accounts", 16.0, look.ink));
-            let (mut changed, mut remove) = (false, None);
-            for i in 0..self.config.accounts.len() {
-                ui.horizontal(|ui| {
-                    let colour = PEOPLE[i % PEOPLE.len()];
-                    let (dot, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
-                    ui.painter().circle_filled(dot.center(), 5.0, colour);
-                    let account = &mut self.config.accounts[i];
-                    changed |= ui
-                        .add(
-                            egui::TextEdit::singleline(&mut account.name)
-                                .char_limit(30)
-                                .desired_width(190.0)
-                                .margin(Margin::symmetric(10, 7))
-                                .font(FontId::proportional(14.0)),
-                        )
-                        .changed();
-                    let (plan, email) = self.plans.get(&account.id).cloned().unwrap_or(("Checking".into(), String::new()));
-                    pill(ui, if plan.is_empty() { "Unknown plan" } else { &plan }, look.soft, look.raised);
-                    ui.label(plain(email, 12.5, look.soft));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if button(ui, "Remove", None) {
-                            remove = Some(account.clone());
-                        }
-                    });
-                });
-            }
-            if changed {
-                self.save();
-            }
-            if let Some(account) = remove {
-                if self.config.accounts.len() == 1 {
-                    self.fail("Keep at least one account.");
-                } else {
-                    self.ask(
-                        "Remove this account?",
-                        format!("{} is only removed from this app. Its login and saved chats stay on this {PC}.", account.name),
-                        "Remove",
-                        Action::RemoveAccount(account.id),
-                    );
-                }
-            }
-            ui.horizontal(|ui| {
-                ui.add_space(18.0);
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.new_account)
-                        .hint_text("Name a new account")
-                        .char_limit(30)
-                        .desired_width(190.0)
-                        .margin(Margin::symmetric(10, 7))
-                        .font(FontId::proportional(14.0)),
-                );
-                if button(ui, "Add account", Some(accent())) {
-                    if self.config.accounts.len() >= MAX_ACCOUNTS {
-                        self.fail("There's room for six accounts.");
-                    } else if self.new_account.trim().is_empty() {
-                        self.fail("Type a name for the account first.");
-                    } else {
-                        self.config.add_account(&std::mem::take(&mut self.new_account));
-                        self.plans_at = 0.0;
-                        self.save();
-                    }
-                }
-            });
-        });
-        card(ui, |ui| {
-            ui.label(bold("Handover", 16.0, look.ink));
-            ui.label(bold("Session instructions", 14.0, look.ink));
-            ui.label(plain("Included in new chats, resumed chats and every handover. Saved automatically.", 12.5, look.soft));
-            if ui
-                .add(
-                    egui::TextEdit::multiline(&mut self.session_instructions)
-                        .desired_width(f32::INFINITY)
-                        .desired_rows(3)
-                        .font(FontId::proportional(14.0))
-                        .hint_text("Add instructions for Claude…"),
-                )
-                .changed()
-                && let Err(error) = save_instructions(&self.session_instructions)
-            {
-                self.fail(error);
-            }
-            ui.add_space(6.0);
-            let mut changed = false;
-            ui.horizontal(|ui| {
-                ui.label(plain("Offer to switch account at", 14.0, look.ink));
-                changed |= ui
-                    .add(egui::DragValue::new(&mut self.config.limit_at).range(10.0..=100.0).suffix("%").max_decimals(0))
-                    .changed();
-            });
-            ui.horizontal(|ui| {
-                changed |= toggle(ui, &mut self.config.auto_fresh, "Automatic handover on the same account");
-                ui.label(plain("Automatic handover on the same account, once a chat is", 14.0, look.ink));
-                changed |= ui
-                    .add(egui::DragValue::new(&mut self.config.context_at).range(10.0..=100.0).suffix("%").max_decimals(0))
-                    .changed();
-                ui.label(plain("full", 14.0, look.ink));
-            });
-            ui.label(plain(
-                "It waits until the chat finishes its turn, then starts a new one from a handover sheet.",
-                12.5,
-                look.soft,
-            ));
-            ui.horizontal(|ui| {
-                changed |= toggle(ui, &mut self.config.close_old, "Close the old window after a handover");
-                ui.label(plain("Close the old window after a handover", 14.0, look.ink));
-            });
-            ui.label(plain(
-                "Waits for the new chat to start and for background jobs to finish. The old chat stays under Projects.",
-                12.5,
-                look.soft,
-            ));
-            if self.config.close_old {
-                ui.horizontal(|ui| {
-                    ui.add_space(24.0);
-                    changed |= toggle(ui, &mut self.config.close_busy, "Even if background jobs are still running");
-                    ui.label(plain("Even if background jobs are still running. This stops them.", 14.0, look.ink));
-                });
-            }
-            ui.horizontal(|ui| {
-                changed |= toggle(ui, &mut self.config.close_idle, "Close Claude tabs not used for a while");
-                ui.label(plain("Close Claude tabs not used for", 14.0, look.ink));
-                let hours = egui::DragValue::new(&mut self.config.idle_hours).range(0.5..=48.0).speed(0.1);
-                changed |= ui.add(hours.suffix(" hours").max_decimals(1)).changed();
-            });
-            ui.label(plain(
-                "Only idle chats with nothing running, and never the tab on screen. The chats stay under Projects.",
-                12.5,
-                look.soft,
-            ));
-            if changed {
-                self.save();
-            }
-        });
-        card(ui, |ui| {
-            ui.label(bold("Alerts", 16.0, look.ink));
-            let mut changed = false;
-            ui.horizontal(|ui| {
-                changed |= toggle(ui, &mut self.config.alerts, "Alert me when an account is nearly full");
-                ui.label(plain(
-                    if cfg!(windows) {
-                        "Windows notification and sound when an account reaches"
-                    } else if cfg!(target_os = "macos") {
-                        "Mac notification and sound when an account reaches"
-                    } else {
-                        "Notification and sound when an account reaches"
-                    },
-                    14.0,
-                    look.ink,
-                ));
-                changed |= ui
-                    .add(egui::DragValue::new(&mut self.config.alert_at).range(10.0..=99.0).suffix("%").max_decimals(0))
-                    .changed();
-                if button(ui, "Test", None) {
-                    notify::show(
-                        "Shiftover alerts are working",
-                        "You'll see one like this when an account is nearly full.",
-                        ui.ctx(),
-                    );
-                }
-            });
-            ui.label(plain("Shiftover needs to be running. You get one more when the limit is used up.", 12.5, look.soft));
-            if changed {
-                self.save();
-            }
-        });
-        self.local_card(ui);
-        card(ui, |ui| {
-            ui.label(bold("Add another helper AI", 16.0, look.ink));
-            let missing = |t: &&helpers::Tool| !self.config.helpers.iter().any(|h| h.kind == t.kind);
-            let missing: Vec<_> = helpers::TOOLS.iter().filter(missing).collect();
-            if !missing.is_empty() {
-                ui.horizontal_wrapped(|ui| {
-                    for tool in missing {
-                        if button(ui, tool.name, None) {
-                            let id = self.config.add_helper(tool.name, tool.kind).id.clone();
-                            self.save();
-                            self.view = View::Helper(id);
-                            self.details = true;
-                        }
-                    }
-                });
-                ui.add_space(4.0);
-                ui.label(plain("Or any other command-line program:", 13.0, look.soft));
-            }
-            ui.horizontal(|ui| {
-                let edit = |value, hint: &str, width| egui::TextEdit::singleline(value).hint_text(hint.to_owned()).desired_width(width).margin(Margin::symmetric(10, 7)).font(FontId::proportional(14.0));
-                ui.add(edit(&mut self.new_helper.0, "Name", 130.0));
-                ui.add(edit(&mut self.new_helper.1, "Command, such as: ollama run llama3", 290.0));
-                if button(ui, "Add", None) {
-                    let command = split_command(&self.new_helper.1);
-                    if self.new_helper.0.trim().is_empty() || command.is_empty() { self.fail("Type a name and a command first."); }
-                    else {
-                        let body = format!("Claude will be able to run this program with your permissions:\n\n{}\n\nIts file access is up to that program.", self.new_helper.1);
-                        self.ask("Add this helper?", body, "Add", Action::AddHelper(self.new_helper.0.clone(), command));
-                    }
-                }
-            });
-            ui.label(plain("The command gets the task as typed input and should print its answer.", 12.5, look.soft));
-        });
-        card(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(bold("Appearance", 16.0, look.ink));
-                let mut theme = ui.ctx().options(|o| o.theme_preference);
-                let before = theme;
-                for (value, name) in [
-                    (
-                        egui::ThemePreference::System,
-                        if cfg!(windows) {
-                            "Match Windows"
-                        } else if cfg!(target_os = "macos") {
-                            "Match macOS"
-                        } else {
-                            "Match system"
-                        },
-                    ),
-                    (egui::ThemePreference::Light, "Light"),
-                    (egui::ThemePreference::Dark, "Dark"),
-                ] {
-                    if button(ui, name, (theme == value).then_some(accent())) {
-                        theme = value;
-                    }
-                }
-                if theme != before {
-                    ui.ctx().set_theme(theme);
-                }
-            });
-            ui.horizontal_wrapped(|ui| {
-                for t in &themes::THEMES {
-                    let chosen = t.id == theme().id;
-                    let l = if ui.visuals().dark_mode { t.dark } else { t.light };
-                    let words = bold(t.name, 13.0, l.ink);
-                    let line = if chosen { Stroke::new(2.0, t.accent) } else { Stroke::new(1.0, look.line) };
-                    let swatch = egui::Button::new((RichText::new("●").size(15.0).color(t.accent), words));
-                    let swatch = swatch.fill(l.card).stroke(line).corner_radius(10).min_size(vec2(0.0, 34.0));
-                    if ui.add(swatch).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() && !chosen {
-                        self.config.theme = t.id.to_owned();
-                        use_theme(ui.ctx(), t.id);
-                        self.save();
-                    }
-                }
-            });
-        });
-        self.updates_card(ui);
-    }
-
-    fn updates_card(&mut self, ui: &mut Ui) {
-        let look = look(ui);
-        card(ui, |ui| {
-            ui.label(bold("Updates", 16.0, look.ink));
-            ui.horizontal(|ui| {
-                if toggle(ui, &mut self.config.updates, "Look for new versions") {
-                    self.save();
-                }
-                ui.label(plain("Look for new versions", 14.0, look.ink));
-            });
-            ui.label(plain(
-                "Asks GitHub every 6 hours while the app is open. Nothing about you or your chats is sent.",
-                12.5,
-                look.soft,
-            ));
-            ui.horizontal(|ui| {
-                let yes = match &self.step {
-                    Step::None => "Check now",
-                    Step::Found(_) => "Update now",
-                    Step::Installing => "",
-                    Step::Ready(_) => "Restart now",
-                };
-                if !yes.is_empty() && !self.looking_for_update && button(ui, yes, None) {
-                    match self.step {
-                        Step::None => self.look_for_update(&ui.ctx().clone()),
-                        Step::Ready(_) if self.open_tabs() > 0 => (self.update_shown, self.update_open) = (true, true),
-                        _ => self.update_or_restart(),
-                    }
-                }
-                let words = match &self.step {
-                    _ if self.looking_for_update => "Checking".into(),
-                    Step::None => format!("You have {}. {}", update::VERSION, self.update_note),
-                    Step::Found(r) => format!("You have {}. {} is out.", update::VERSION, r.version),
-                    Step::Installing => "Updating. You can keep working.".into(),
-                    Step::Ready(version) => format!("{version} is ready. It starts the next time you open Shiftover."),
-                };
-                ui.label(plain(words, 12.5, look.soft));
-            });
-        });
     }
 
     fn dialogs(&mut self, ctx: &egui::Context) {
@@ -2470,6 +2204,12 @@ impl eframe::App for App {
             match_desktop(ctx);
         }
         self.update(ctx);
+        if !matches!(self.view, View::Job(_)) {
+            self.watch = None;
+        }
+        if self.view != View::Usage {
+            self.stats.pause();
+        }
     }
 
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
@@ -2484,6 +2224,10 @@ impl eframe::App for App {
             .frame(Frame::new().fill(look.page).inner_margin(Margin { left: 24, right: 12, top: 20, bottom: 0 }))
             .show(ui, |ui| {
                 match self.view.clone() {
+                    View::Job(id) => {
+                        self.job_page(ui, &id);
+                        return;
+                    }
                     View::Account(id) => {
                         self.workspace(ui, &id, false);
                         return;
@@ -2503,8 +2247,9 @@ impl eframe::App for App {
                         match self.view.clone() {
                             View::Overview => self.overview(ui),
                             View::Projects => self.projects_page(ui),
+                            View::Usage => self.usage_page(ui),
                             View::Project(folder) => self.project_page(ui, &folder),
-                            View::Account(_) | View::Helper(_) | View::Dash => unreachable!(),
+                            View::Account(_) | View::Helper(_) | View::Job(_) | View::Dash => unreachable!(),
                             View::Settings => self.settings(ui),
                         }
                     });
@@ -2582,6 +2327,7 @@ fn main() -> eframe::Result {
             match std::env::var("SHIFTOVER_VIEW").as_deref() {
                 Ok("dash") => app.view = View::Dash,
                 Ok("projects") => app.view = View::Projects,
+                Ok("usage") => app.view = View::Usage,
                 Ok("project") => app.view = View::Project(app.config.project.clone()),
                 Ok("settings") => app.view = View::Settings,
                 Ok(id) if app.config.helpers.iter().any(|h| h.id == id) => app.view = View::Helper(id.into()),

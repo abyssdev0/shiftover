@@ -122,6 +122,7 @@ impl App {
     fn tile(&mut self, ui: &mut Ui, id: &str, name: &str, colour: Color32, interactive: bool) {
         let l = look(ui);
         let chat = chat_in_window(&self.snap.sessions, id).filter(|s| text(s, "state") != "closed");
+        let waiting = chat.is_some_and(|s| self.handover_waiting(s));
         let (state, ink) = match chat.map(|s| text(s, "state")) {
             Some("working") => (text(chat.unwrap_or(&Value::Null), "doing").to_owned(), colour),
             Some("waiting") => ("Needs you".into(), WARN),
@@ -146,6 +147,13 @@ impl App {
                     self.details = false;
                 }
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    if waiting {
+                        let font = egui::FontId::proportional(12.5);
+                        let width = |s: &str| ui.painter().layout_no_wrap(s.into(), font.clone(), l.soft).size().x;
+                        if width(HANDOVER_WAIT) + width(&state) + ui.spacing().item_spacing.x <= ui.available_width() {
+                            ui.label(plain(HANDOVER_WAIT, 12.5, l.soft));
+                        }
+                    }
                     ui.add(egui::Label::new(plain(state, 12.5, ink)).truncate());
                 });
             });

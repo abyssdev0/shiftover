@@ -87,12 +87,19 @@ fn helper_command<'a>(helper: &Helper, task: &'a str, file: &std::path::Path) ->
 }
 
 /// Runs a local model on its own thread, so the job stays live in the app and can be cancelled while the model is thinking.
-fn run_local(helper: &Helper, project: &str, task: &str, tick: &mut dyn FnMut(&str, u64) -> bool) -> Res<local::Answer> {
+fn run_local(
+    helper: &Helper,
+    project: &str,
+    task: &str,
+    log: jobs::Log,
+    tick: &mut dyn FnMut(&str, u64) -> bool,
+) -> Res<local::Answer> {
     let (send, receive) = std::sync::mpsc::channel();
     let (news, stop) = (Arc::new(Mutex::new((String::new(), 0))), Arc::new(AtomicBool::new(false)));
     let (helper, project, task, shared, halt) = (helper.clone(), project.to_owned(), task.to_owned(), news.clone(), stop.clone());
     std::thread::spawn(move || {
         let step = |doing: &str, tokens: u64| {
+            log.append(format!("{doing}\n").as_bytes());
             if let Ok(mut news) = shared.lock() {
                 *news = (doing.to_owned(), tokens);
             }
@@ -134,8 +141,9 @@ fn run_helper(account: &str, args: &Value, cancelled: &dyn Fn() -> bool) -> (Str
     let (id, started) = (unique(), now());
     let path = data_dir().join("jobs").join(format!("{id}.json"));
     let mut job = json!({"id": id, "helper": helper.id, "title": clip(text(args, "title"), 120), "account": account,
-                         "project": project, "status": "running", "started": started, "beat": started});
+                         "project": project, "model": "", "effort": "", "status": "running", "started": started, "beat": started});
     let _ = write_json(&path, &job);
+    let log = jobs::Log::start(path.with_extension("log"));
     if helper.kind == "local" {
         let have = match local::models(&helper.url, &helper.api) {
             Ok(have) => have,
@@ -159,7 +167,7 @@ fn run_helper(account: &str, args: &Value, cancelled: &dyn Fn() -> bool) -> (Str
         let _ = write_json(&path, &job);
         let helper = &helper;
         let mut watch = Watch::new(started);
-        let result = run_local(helper, &project, task, &mut |doing, tokens| {
+        let result = run_local(helper, &project, task, log.clone(), &mut |doing, tokens| {
             if now() - num(&job, "beat") > 5.0 || text(&job, "doing") != doing {
                 (job["beat"], job["doing"], job["tokens"]) = (json!(now()), json!(doing), json!(tokens));
                 let _ = write_json(&path, &job);
@@ -176,14 +184,15 @@ fn run_helper(account: &str, args: &Value, cancelled: &dyn Fn() -> bool) -> (Str
             }
             Err(error) => (format!("{} failed: {error}", helper.name), true),
         };
+        log.append(answer.as_bytes());
         return finish(&path, job, &answer, failed);
     }
     let file = path.with_extension("task.txt");
     let mut watch = Watch::new(started);
     let result = helper_command(helper, task, &file).and_then(|(mut command, input)| {
         command.current_dir(&project);
-        run_watched(command, input, |printed| {
-            if now() - num(&job, "beat") > 5.0 {
+        run_logged(command, input, Some(log), |printed, header| {
+            if jobs::reported(&mut job, header, helper.kind == "codex", false) || now() - num(&job, "beat") > 5.0 {
                 job["beat"] = json!(now());
                 let _ = write_json(&path, &job);
             }
@@ -192,6 +201,9 @@ fn run_helper(account: &str, args: &Value, cancelled: &dyn Fn() -> bool) -> (Str
         .map_err(|e| e.to_string())
     });
     let _ = std::fs::remove_file(&file);
+    if let Ok(done) = &result {
+        jobs::reported(&mut job, &done.err, helper.kind == "codex", true);
+    }
     if let Some(why) = watch.why {
         let (out, err) = result.map(|done| (done.out, done.err)).unwrap_or_default();
         return stopped(&path, job, &format!("{} {why}.\n{}\n{}", helper.name, out.trim(), clip_end(&err, 2000)));
@@ -214,9 +226,25 @@ fn stopped(path: &std::path::Path, job: Value, answer: &str) -> (String, bool) {
 
 fn end(path: &std::path::Path, mut job: Value, answer: &str, status: &str) -> (String, bool) {
     job["status"] = json!(status);
+    if status != "done" {
+        // The rest of the reply can include the helper's output.
+        let reason = answer.lines().next().unwrap_or_default();
+        job["error"] = json!(clip(jobs::clean(reason).trim(), 500));
+    }
     job["ended"] = json!(now());
     let _ = write_json(path, &job);
     (clip(answer, 60_000), status != "done")
+}
+
+#[test]
+fn watch_keeps_only_the_reason() {
+    let path = std::env::temp_dir().join(format!("job-{}.json", unique()));
+    for status in ["failed", "stopped"] {
+        let answer = "\x1b[31mStopped\x1b[0m.\nhelper output";
+        assert_eq!(end(&path, json!({}), answer, status), (answer.into(), true));
+        assert_eq!(read_json(&path).unwrap()["error"], "Stopped.");
+    }
+    std::fs::remove_file(path).unwrap();
 }
 
 fn tools() -> Value {

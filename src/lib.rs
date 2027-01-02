@@ -1,12 +1,14 @@
 //! State, usage, launching and handover logic. No interface code in here.
 pub mod helpers;
 pub mod history;
+pub mod jobs;
 #[cfg(target_os = "linux")]
 pub mod linux;
 pub mod local;
 #[cfg(target_os = "macos")]
 pub mod mac;
 pub mod pictures;
+pub mod tokens;
 pub mod update;
 
 use serde_json::{Map, Value, json};
@@ -901,10 +903,14 @@ pub fn shares_window(chat: &Value, sessions: &[Value]) -> bool {
 
 pub fn load_jobs(at: f64) -> Vec<Value> {
     let mut found = load_folder("jobs");
+    let folder = data_dir().join("jobs");
     found.retain(|j| at - num(j, "started") < DAY);
     for job in &mut found {
+        let id = text(job, "id");
+        job["has_log"] = json!(jobs::valid_id(id) && folder.join(format!("{id}.log")).is_file());
         if text(job, "status") == "running" && at - num(job, "beat") > 30.0 {
             job["status"] = json!("stopped");
+            job["error"] = json!("The helper ended without finishing.");
         }
     }
     newest_first(&mut found, "started");
@@ -923,7 +929,10 @@ pub fn tidy() {
         for entry in fs::read_dir(data_dir().join(sub)).into_iter().flatten().flatten() {
             let age = entry.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
             if age.is_some_and(|a| a.as_secs_f64() > 30.0 * DAY) {
-                let _ = fs::remove_file(entry.path());
+                let path = entry.path();
+                if fs::remove_file(&path).is_ok() && sub == "jobs" && path.extension().is_some_and(|e| e == "json") {
+                    let _ = fs::remove_file(path.with_extension("log"));
+                }
             }
         }
     }
@@ -937,8 +946,9 @@ pub struct Window {
     pub resets: f64,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Usage {
+    pub models: Vec<(String, Window)>,
     pub five: Option<Window>,
     pub week: Option<Window>,
     /// When this was read, or 0 if it never has been.
@@ -964,7 +974,16 @@ pub fn account_usage(account: &str, sessions: &[Value], at: f64) -> Usage {
         return Usage::default();
     };
     let view = |key: &str| window(best["limits"][key]["used_percentage"].as_f64(), num(&best["limits"][key], "resets_at"), at);
-    Usage { five: view("five_hour"), week: view("seven_day"), at: num(best, "limits_at") }
+    // Status lines don't carry the individual weekly limits.
+    let mut models = Vec::new();
+    if let Some(saved) = asked.as_ref().and_then(|r| r["limits"]["models"].as_object()) {
+        for (name, limit) in saved {
+            if let Some(w) = window(limit["used_percentage"].as_f64(), num(limit, "resets_at"), at) {
+                models.push((name.clone(), w));
+            }
+        }
+    }
+    Usage { models, five: view("five_hour"), week: view("seven_day"), at: num(best, "limits_at") }
 }
 
 fn reading_path(account: &str) -> PathBuf {
@@ -977,6 +996,17 @@ type Reported = (f64, f64);
 
 /// The 5-hour limit, if there is one, and the weekly one.
 pub fn parse_usage(report: &str, at: f64, behind_utc: Option<f64>) -> Option<(Option<Reported>, Reported)> {
+    let reading = parse_report(report, at, behind_utc)?;
+    Some((reading.five, reading.week))
+}
+
+struct Report {
+    five: Option<Reported>,
+    week: Reported,
+    models: Vec<(String, Reported)>,
+}
+
+fn parse_report(report: &str, at: f64, behind_utc: Option<f64>) -> Option<Report> {
     let lines: Vec<String> = report.lines().map(|l| l.trim().to_lowercase()).collect();
     let find = |wanted: &dyn Fn(&str) -> bool, longest: f64| {
         lines.iter().enumerate().filter(|(_, l)| wanted(l)).find_map(|(i, first)| {
@@ -993,8 +1023,36 @@ pub fn parse_usage(report: &str, at: f64, behind_utc: Option<f64>) -> Option<(Op
         })
     };
     // Some plans have extra weekly limits for one model, which aren't the main one.
-    let week = find(&|l| l.starts_with("current week") && (l.contains("all models") || !l.contains('(')), 7.1 * DAY)?;
-    Some((find(&|l| l.starts_with("current session"), 5.1 * 3600.0), week))
+    let week =
+        find(&|l| l.starts_with("current week") && (l.contains("all models") || !l.starts_with("current week (")), 7.1 * DAY)?;
+    let five = find(&|l| l.starts_with("current session"), 5.1 * 3600.0);
+    let mut models = Vec::new();
+    for line in &lines {
+        let Some((name, _)) = line.strip_prefix("current week (").and_then(|s| s.split_once(')')) else { continue };
+        let name = name.trim_end_matches(" only").trim();
+        if name.is_empty() || name == "all models" {
+            continue;
+        }
+        if let Some(limit) = find(&|l| l == line, 7.1 * DAY) {
+            let mut label = name.to_owned();
+            if let Some(first) = label.get_mut(..1) {
+                first.make_ascii_uppercase();
+            }
+            models.push((label, limit));
+        }
+    }
+    Some(Report { five, week, models })
+}
+
+#[test]
+fn separate_model_limits() {
+    let report = "Current session: 11% used\nCurrent week (Fable): 21% used · resets in 2d 3h\n\
+        Current week (Opus only)\n45% used\nCurrent week (all models): 32% used";
+    let reading = parse_report(report, 100.0, None).unwrap();
+    assert_eq!(reading.five, Some((11.0, 0.0)));
+    assert_eq!(reading.week, (32.0, 0.0));
+    assert_eq!(reading.models, [("Fable".into(), (21.0, 100.0 + 51.0 * 3600.0)), ("Opus".into(), (45.0, 0.0))]);
+    assert!(parse_usage("Current week (Fable): 21% used", 100.0, None).is_none());
 }
 
 /// Reads "12:40am (UTC)", "jan 4 at 1pm (europe/london)" or "in 3h 5m". `behind_utc` is this PC's own offset in seconds,
@@ -1091,7 +1149,7 @@ pub fn ask_usage(account: &Account, known: Usage) -> Res<()> {
     use_account(&mut command, account);
     let done = run_with_input(command, "", for_seconds(45)).map_err(|e| e.to_string())?;
     let at = now();
-    let Some((five, week)) = parse_usage(&done.out, at, behind_utc()) else {
+    let Some(Report { five, week, models }) = parse_report(&done.out, at, behind_utc()) else {
         // Only the start of each line, to learn its wording without copying anything personal.
         let lines: Vec<_> =
             done.out.lines().chain(done.err.lines()).filter(|l| l.contains('%')).map(|l| clip(l, 40)).take(4).collect();
@@ -1108,6 +1166,10 @@ pub fn ask_usage(account: &Account, known: Usage) -> Res<()> {
     let mut limits = json!({"seven_day": limit(week, known.week)});
     if let Some(five) = five {
         limits["five_hour"] = limit(five, known.five);
+    }
+    for (name, reading) in models {
+        let before = known.models.iter().find(|(n, _)| n == &name).map(|(_, w)| *w);
+        limits["models"][&name] = limit(reading, before);
     }
     write_json(&reading_path(&account.id), &json!({"limits": limits, "limits_at": at}))
 }
@@ -1492,13 +1554,22 @@ pub fn run_with_input(command: Command, input: &str, mut tick: impl FnMut() -> b
 }
 
 /// The same, but `tick` also hears how many bytes the program has printed so far.
-pub fn run_watched(mut command: Command, input: &str, mut tick: impl FnMut(usize) -> bool) -> io::Result<Finished> {
+pub fn run_watched(command: Command, input: &str, mut tick: impl FnMut(usize) -> bool) -> io::Result<Finished> {
+    run_logged(command, input, None, |n, _| tick(n))
+}
+
+pub fn run_logged(
+    mut command: Command,
+    input: &str,
+    log: Option<jobs::Log>,
+    mut tick: impl FnMut(usize, &str) -> bool,
+) -> io::Result<Finished> {
     let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
     let (mut stdin, input) = (child.stdin.take(), input.to_owned());
     std::thread::spawn(move || stdin.take().map(|mut s| s.write_all(input.as_bytes())));
     type Output = (Arc<Mutex<Vec<u8>>>, std::sync::mpsc::Receiver<()>);
     const MOST: usize = 32 << 20; // bytes kept, so a runaway program can't fill the memory
-    fn drain(mut from: impl Read + Send + 'static) -> Output {
+    fn drain(mut from: impl Read + Send + 'static, log: Option<jobs::Log>) -> Output {
         let (send, receive) = std::sync::mpsc::channel();
         let all = Arc::new(Mutex::new(vec![]));
         let shared = Arc::downgrade(&all);
@@ -1511,6 +1582,9 @@ pub fn run_watched(mut command: Command, input: &str, mut tick: impl FnMut(usize
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                     Err(_) => break,
                 };
+                if let Some(log) = &log {
+                    log.append(&part[..n]);
+                }
                 // Nobody is waiting for the rest once the other end is gone.
                 let Some(all) = shared.upgrade() else { break };
                 if let Ok(mut all) = all.lock() {
@@ -1523,7 +1597,7 @@ pub fn run_watched(mut command: Command, input: &str, mut tick: impl FnMut(usize
         });
         (all, receive)
     }
-    let (out, err) = (child.stdout.take().map(drain), child.stderr.take().map(drain));
+    let (out, err) = (child.stdout.take().map(|p| drain(p, log.clone())), child.stderr.take().map(|p| drain(p, log.clone())));
     let mut last = Instant::now();
     let status = loop {
         if let Some(status) = child.try_wait()? {
@@ -1532,7 +1606,11 @@ pub fn run_watched(mut command: Command, input: &str, mut tick: impl FnMut(usize
         if last.elapsed() > Duration::from_millis(500) {
             last = Instant::now();
             let size = |o: &Option<Output>| o.as_ref().map_or(0, |(all, _)| all.lock().map_or(0, |all| all.len()));
-            if !tick(size(&out) + size(&err)) {
+            let header = log
+                .as_ref()
+                .and_then(|_| err.as_ref()?.0.lock().ok().map(|v| v[..v.len().min(8192)].to_vec()))
+                .unwrap_or_default();
+            if !tick(size(&out) + size(&err), &String::from_utf8_lossy(&header)) {
                 stop_tree(&mut child);
             }
         }
@@ -1757,6 +1835,21 @@ pub fn limit_offer(
     })
 }
 
+fn fresh_allowed(config: &Config, s: &Value, usage: &dyn Fn(&str) -> f64, skip: &dyn Fn(&str) -> bool) -> bool {
+    let account = text(s, "account");
+    config.auto_fresh
+        && num(s, "context") >= config.context_at
+        && s["unwatched"] != true
+        && s["limit_hit"] != true
+        && !skip(text(s, "id"))
+        && config.accounts.iter().any(|a| a.id == account)
+        && usage(account) < config.limit_at
+}
+
+pub fn fresh_waiting(config: &Config, s: &Value, usage: &dyn Fn(&str) -> f64, skip: &dyn Fn(&str) -> bool) -> bool {
+    matches!(text(s, "state"), "working" | "waiting") && fresh_allowed(config, s, usage, skip)
+}
+
 /// The long, idle chat that should restart from a sheet on the same account.
 pub fn fresh_due(
     config: &Config,
@@ -1765,21 +1858,11 @@ pub fn fresh_due(
     skip: &dyn Fn(&str) -> bool,
     at: f64,
 ) -> Option<Value> {
-    if !config.auto_fresh {
-        return None;
-    }
     sessions
         .iter()
         .find(|s| {
             let quiet_for = at - num(s, "state_at");
-            text(s, "state") == "idle"
-                && s["unwatched"].as_bool() != Some(true)
-                && !skip(text(s, "id"))
-                && s["limit_hit"].as_bool() != Some(true)
-                && num(s, "context") >= config.context_at
-                && (5.0..600.0).contains(&quiet_for)
-                && config.accounts.iter().any(|a| a.id == text(s, "account"))
-                && usage(text(s, "account")) < config.limit_at
+            text(s, "state") == "idle" && (5.0..600.0).contains(&quiet_for) && fresh_allowed(config, s, usage, skip)
         })
         .cloned()
 }

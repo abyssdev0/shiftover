@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.0.0-beta.7
+
+- Watch now explains why a helper failed or stopped, even if it printed nothing.
+- Open tabs are saved while you work so they can return after a crash or forced shutdown.
+- Long chats now tell you when handover is waiting for the current turn to end.
+- The weekly reset time no longer covers the percentage in narrow places.
+- Watch live helper output, see the reported model and effort, and reopen finished Codex chats in a terminal tab.
+- Settings are tidier, in four sections. You now add accounts on the **Usage** page
+- Weekly limits show the day and time they reset, and an unused 5-hour limit says that it starts with your next message
+- Added a Usage page with account limits, weekly pace warnings, token and tool charts, and CSV export.
+
 ## 1.0.0-beta.6
 
 - Your open terminals come back when you close Shiftover and open it again, not only after **Restart now**

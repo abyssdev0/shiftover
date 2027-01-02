@@ -25,6 +25,7 @@ sheet, and lets Claude pass jobs to ChatGPT, Gemini, other AI tools or models ru
 
 ## What it does
 
+- **Usage page.** Compare limits, tokens by model and tool calls across accounts, and export a local CSV report.
 - **Live usage.** 5-hour and weekly limits with reset times, using the numbers Claude Code itself reports.
 - **Short handovers.** The old chat writes a short sheet and a new chat starts from it, so the new one doesn't have to
   re-read the whole conversation. If the old chat has hit its limit, Shiftover builds a simpler sheet from what it tracked.
@@ -42,8 +43,11 @@ sheet, and lets Claude pass jobs to ChatGPT, Gemini, other AI tools or models ru
 - **Pictures.** See the pictures a chat made or looked at beside its terminal.
 - **Helpers.** Claude can give jobs to ChatGPT (through Codex), Gemini, [other AI tools](#other-ai-helpers), local models or any
   command-line program you add.
+- **Watch** helper jobs and reopen finished Codex chats. If a job failed, it says why. Job output is kept on this PC for up to 30 days.
 
 <img src="docs/images/account.png" width="700" alt="One account's page: its terminal, usage, live task list and the pictures the chat made">
+
+<img src="docs/images/usage.png" width="700" alt="The Usage page: three accounts, rings for the 5-hour and weekly limits, and the tokens used">
 
 ## Get started
 
@@ -131,7 +135,7 @@ network paths.
 
 New chats, continued chats and handovers open inside Shiftover. External sessions stay in their original windows.
 Each session has its own ×. Closing a live tab asks first, and also ends what the tab
-started, except a program that detached itself, such as a web browser. Finished tabs keep their output until dismissed. Quitting Shiftover stops its live terminals. They open again next time, each with its own chat. Helpers start a new chat.
+started, except a program that detached itself, such as a web browser. Finished tabs keep their output until dismissed. Quitting Shiftover stops its live terminals. They open again next time, each with its own chat, and also after a crash or a forced shutdown. Helpers start a new chat.
 [Other AI helpers](#other-ai-helpers) need their own command-line tools. Local and custom helpers accept independent tasks, one per line.
 
 ### Dash
@@ -144,7 +148,7 @@ Dash only names those while they run.
 
 ### Themes
 
-Pick light, dark or **Match Windows** (**Match macOS** on a Mac, **Match system** on Linux), and a colour theme, under **Settings > Appearance**.
+Pick light, dark or **Match Windows** (**Match macOS** on a Mac, **Match system** on Linux), and a colour theme, under **Settings > General**.
 
 ### Handing over
 
@@ -152,8 +156,8 @@ Under **Settings → Handover**, edit **Session instructions** to include your o
 and at the top of every handover sheet. Clear the field to send no extra instructions. Changes apply on the next launch.
 
 Press **Hand over** to continue in a new chat on the account with the most room. If no other account has room, it uses the same
-one. **Fresh chat** doesn't hand anything over. To move long chats to a new one on the same account, turn on **Automatic handover
-on the same account** in Settings. Shiftover also offers a
+one. **Fresh chat** doesn't hand anything over. To move long chats to a new one on the same account, turn on **Hand over when a
+chat gets long** in Settings. If the chat is still working by then, it says that the handover is waiting for the turn to end. Shiftover also offers a
 handover when an account reaches 90% of a limit, which you can change in Settings. It never switches accounts without your
 click.
 
@@ -185,7 +189,7 @@ You're responsible for following the terms of each service you use, including an
 
 <img src="docs/images/local-models.png" width="700" alt="The page for an Ollama server, with its models and the jobs they have done">
 
-Go to **Settings > Connect local models**, type the address of the PC that runs your models, or `localhost`, and press
+Go to **Settings > Helpers > Connect local models**, type the address of the PC that runs your models, or `localhost`, and press
 **Connect**. The model list refreshes every 30 seconds.
 
 | Server | Usual port | To allow other PCs |
@@ -202,7 +206,7 @@ Then ask Claude something like *"Get Ollama to summarise this project."* Local m
 
 ## Other AI helpers
 
-Go to **Settings > Add another helper AI** and pick one. If its tool is missing, the helper's page shows the install command.
+Go to **Settings > Helpers > Add another helper AI** and pick one. If its tool is missing, the helper's page shows the install command.
 Run it in PowerShell, or a terminal on Mac and Linux, restart Shiftover, then open the helper's page and press **Open** to sign in.
 
 | Helper | Work is sent to | Install command |
@@ -237,7 +241,7 @@ While it's open, Shiftover asks GitHub for a newer version when it starts and ev
 An update is checked against its checksum and test-started before it replaces the app. Your open chats keep running. The new
 version starts the next time you open Shiftover, or when you press **Restart now**. That stops what the
 open terminals are running, then opens them again with their chats. Helpers start a new chat. Turn updates off, or check
-yourself, under **Settings > Updates**.
+yourself, under **Settings > General**.
 
 ## If something goes wrong
 

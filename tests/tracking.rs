@@ -91,6 +91,31 @@ fn unsafe_session_id_is_ignored() {
 }
 
 #[test]
+fn handover_waits_only_for_eligible_turns() {
+    let mut config = Config { auto_fresh: true, ..Config::default() };
+    let chat = json!({"id":"s", "account":"one", "state":"working", "context":config.context_at});
+    let waits = |s: &Value| fresh_waiting(&config, s, &|_| 5., &|_| false);
+    assert!(waits(&chat));
+    for (field, value, expected) in [
+        ("state", json!("waiting"), true),
+        ("state", json!("idle"), false),
+        ("state", json!("closed"), false),
+        ("context", json!(config.context_at - 1.), false),
+        ("account", json!("missing"), false),
+        ("unwatched", json!(true), false),
+        ("limit_hit", json!(true), false),
+    ] {
+        let mut changed = chat.clone();
+        changed[field] = value;
+        assert_eq!(waits(&changed), expected, "{field}");
+    }
+    assert!(!fresh_waiting(&config, &chat, &|_| config.limit_at, &|_| false));
+    assert!(!fresh_waiting(&config, &chat, &|_| 5., &|id| id == "s"));
+    config.auto_fresh = false;
+    assert!(!fresh_waiting(&config, &chat, &|_| 5., &|_| false));
+}
+
+#[test]
 fn switch_offer_and_automatic_fresh_chat() {
     hook("s", "one", "UserPromptSubmit", json!({"prompt": "go"}), T);
     status("s", "one", 5.0, 70.0, T);
@@ -197,7 +222,12 @@ fn alerts_once_per_limit_until_it_resets() {
     let mut config = Config::default();
     let mut alert = |config: &Config, used: f64| {
         let week = Some(Window { used, resets: T + 7200.0 });
-        alerts_due(config, &|id| if id == "one" { Usage { five: None, week, at: T } } else { Usage::default() }, &mut told, T)
+        alerts_due(
+            config,
+            &|id| if id == "one" { Usage { week, at: T, ..Usage::default() } } else { Usage::default() },
+            &mut told,
+            T,
+        )
     };
     assert!(alert(&config, 84.0).is_empty());
     let first = alert(&config, 86.0);
@@ -227,13 +257,17 @@ fn reads_claude_codes_usage_report() {
 fn the_newest_reading_wins_wherever_it_came_from() {
     status("r1", "ra", 94.0, 1.0, T);
     let asked = |used: f64, at: f64| {
-        let limits = json!({"seven_day": {"used_percentage": used, "resets_at": T + 9000.0}});
+        let limits =
+            json!({"seven_day": {"used_percentage": used, "resets_at": T + 9000.0}, "models":{"Fable":{"used_percentage":99.0}}});
         write_json(&data_dir().join("reading-ra.json"), &json!({"limits": limits, "limits_at": at})).unwrap();
         account_usage("ra", &sessions("ra"), T + 100.0)
     };
     let newer = asked(96.0, T + 60.0);
     assert_eq!((newer.week.unwrap().used, newer.at), (96.0, T + 60.0));
-    assert_eq!(asked(90.0, T - 60.0).week.unwrap().used, 94.0);
+    let latest = asked(90.0, T - 60.0);
+    assert_eq!(latest.week.unwrap().used, 94.0);
+    assert_eq!(latest.models[0].1.used, 99.0);
+    assert_eq!(latest.highest(), 94.0);
 }
 
 #[test]

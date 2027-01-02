@@ -49,7 +49,7 @@ fn main_folder(folder: &str) -> String {
 }
 
 /// What the user typed, or None for tool results and text the app added by itself.
-fn typed(line: &Value) -> Option<String> {
+pub(crate) fn typed(line: &Value) -> Option<String> {
     let flagged = |key: &str| line[key].as_bool() == Some(true);
     if text(line, "type") != "user" || flagged("isMeta") || flagged("isSidechain") || flagged("isCompactSummary") {
         return None;

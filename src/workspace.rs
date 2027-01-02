@@ -94,6 +94,25 @@ impl App {
                 }
             });
         });
+        if let Some(bot) = &bot {
+            let current = active.as_ref().and_then(|tab| self.resumed.iter().find(|(_, t)| *t == tab).map(|(s, _)| s));
+            let label = self
+                .snap
+                .jobs
+                .iter()
+                .find(|j| text(j, "helper") == id && current.is_none_or(|s| text(j, "session") == s))
+                .map(|job| format!("{}: {}", if current.is_some() { "Chat" } else { "Latest job" }, watch::model(job)))
+                .unwrap_or_else(|| {
+                    if bot.kind == "codex" && current.is_none() {
+                        format!("Default: {}", watch::model(&self.snap.defaults))
+                    } else {
+                        bot.model.clone()
+                    }
+                });
+            if !label.is_empty() {
+                ui.label(plain(label, 13., l.soft));
+            }
+        }
         ui.add_space(5.);
         if self.details {
             ScrollArea::vertical()
@@ -246,9 +265,9 @@ impl App {
                         ui.label(plain(clip(folder(project), 25), 13., l.soft)).on_hover_text(project);
                         ui.add_space(10.);
                         let usage = if !helper {
-                            self.snap.usage.get(id).copied()
+                            self.snap.usage.get(id).cloned()
                         } else if bot.as_ref().is_some_and(|h| h.kind == "codex") {
-                            Some(self.snap.codex)
+                            Some(self.snap.codex.clone())
                         } else {
                             None
                         };
@@ -273,6 +292,9 @@ impl App {
                         ui.label(bold("Activity", 14., l.ink));
                         if let Some(s) = &session {
                             ui.label(plain(text(s, "doing"), 13., l.soft));
+                            if self.handover_waiting(s) {
+                                ui.label(plain(HANDOVER_WAIT, 13., l.soft));
+                            }
                             for (name, status) in tasks_of(s) {
                                 ui.horizontal_top(|ui| {
                                     task_mark(ui, &status, accent);
@@ -291,8 +313,10 @@ impl App {
                             ));
                         }
                         for j in &jobs {
-                            ui.label(plain(text(j, "title"), 13., l.ink));
-                            ui.label(plain(text(j, "status"), 12., accent));
+                            ui.add(egui::Label::new(plain(text(j, "title"), 13., l.ink)).truncate())
+                                .on_hover_text(text(j, "title"));
+                            ui.label(plain(format!("{} - {}", text(j, "status"), watch::model(j)), 12., l.soft));
+                            ui.horizontal_wrapped(|ui| self.job_buttons(ui, j));
                         }
                         if !pictures.is_empty() {
                             ui.add_space(12.);

@@ -1,6 +1,6 @@
 [package]
 name = "shiftover"
-version = "1.0.0-beta.6"
+version = "1.0.0-beta.7"
 edition = "2024"
 rust-version = "1.92"
 description = "An app for Windows, Mac and Linux that tracks Claude Code accounts, hands work over between chats, and lets Claude use other AIs as helpers"
